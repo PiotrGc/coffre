@@ -1,0 +1,28 @@
+# CI du coffre : à chaque push et pull request, sous Linux, la même vérification qu'en local.
+# Lance scripts/verifier.sh (format, clippy, tests) puis les mutations, dans le conteneur des outils
+# (outils.Dockerfile, image rust épinglée par digest) : la CI teste exactement ce que Piotr teste.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+# Droits minimaux : la CI lit le code, elle ne publie rien et n'a besoin d'aucun secret.
+permissions:
+  contents: read
+
+jobs:
+  verifier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # Épinglée par SHA (v7.0.1) : un tag d'action peut être déplacé, un SHA de commit non.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Format, clippy et tests
+        run: scripts/verifier.sh
+
+      - name: Mutations
+        run: scripts/conteneur.sh python3 -I scripts/mutations.py
