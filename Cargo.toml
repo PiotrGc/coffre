@@ -1,0 +1,14 @@
+[package]
+name = "coffre"
+version = "0.0.0"
+edition = "2024"
+# 1.100 : la version de l'image des outils (outils.Dockerfile). Rien de plus ancien n'est testé.
+rust-version = "1.100"
+description = "Coffre de secrets en ligne de commande, pour le homelab de Piotr."
+license = "MIT"
+publish = false
+
+[dependencies]
+# Effacement des secrets en mémoire, d'une façon que le compilateur ne peut pas retirer.
+# Vérifiée sur crates.io le 11/12/2026 : 1.9.2 publiée le 17/11/2026, dépôt RustCrypto/utils.
+zeroize = "1.9.2"

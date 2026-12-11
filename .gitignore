@@ -1,0 +1,8 @@
+# Fichiers produits par la compilation
+/target/
+
+# Un coffre chiffré ne va JAMAIS dans le dépôt, même chiffré : il permettrait une attaque hors ligne sur le
+# mot de passe maître. Le seul fichier de ce type autorisé est le coffre de référence des tests (V0.1),
+# chiffré avec un mot de passe fictif écrit dans le test.
+*.chiffre
+!/tests/reference.chiffre
