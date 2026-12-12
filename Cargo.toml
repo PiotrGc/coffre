@@ -23,3 +23,12 @@ chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 libc = "0.2.191"
 # Saisie du mot de passe maître sans écho dans le terminal. 7.5.5 publiée le 10/11/2026.
 rpassword = "7.5.5"
+
+# Argon2 (et Blake2, qu'il utilise) optimisés même dans le build de développement (`cargo test`) : non
+# optimisé, Argon2 est des dizaines de fois plus lent, et chaque test d'intégration lance plusieurs
+# dérivations. Ne change rien au binaire installé (`--release` est déjà optimisé).
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

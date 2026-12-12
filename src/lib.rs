@@ -2,6 +2,7 @@
 //! Utilisé par : `main.rs`, et les tests d'intégration (`tests/`) à partir de la V0.2.
 //! Pourquoi une bibliothèque séparée : les tests peuvent appeler chaque fonction directement.
 
+pub mod commandes;
 pub mod contenu;
 pub mod crypto;
 pub mod entete;

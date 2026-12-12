@@ -1,0 +1,561 @@
+//! Tests d'intégration des commandes (V0.2) : chaque test lance le VRAI binaire `coffre`, comme Piotr le
+//! fera dans son terminal, et regarde ce qu'il produit (code de sortie, stdout, stderr, fichier du coffre).
+//! Utilisé par : `cargo test` (Cargo compile chaque fichier de `tests/` comme un programme à part, qui ne
+//! voit que l'API publique de la bibliothèque `coffre`).
+//!
+//! Règles communes à tous les tests :
+//! - chaque test a son propre dossier temporaire (`Bac`), effacé à la fin même si le test échoue ;
+//! - les variables d'environnement sont passées au processus lancé (`Command::env`), jamais posées dans le
+//!   processus des tests (`std::env::set_var` changerait l'environnement des autres tests en parallèle) ;
+//! - `COFFRE_PARAMETRES_ESSAI` : Argon2 au minimum (64 MiB, 1 passe), sinon 2 GiB et 2 s par commande ;
+//! - toutes les valeurs et tous les mots de passe sont FICTIFS, et `executer` vérifie à CHAQUE lancement
+//!   qu'aucun d'eux n'apparaît sur stdout ou stderr ;
+//! - les tests tournent en root dans le conteneur : root lit tout, donc on vérifie les droits par leurs bits.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+// `ExitStatusExt` (Unix) : donne `signal()`, le numéro du signal qui a tué un processus.
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use coffre::contenu::Entrees;
+use coffre::crypto;
+use coffre::entete::{Entete, M_MIN, P_MIN, Parametres, T_MIN};
+use coffre::erreur::Erreur;
+
+// Mots de passe maîtres et valeurs FICTIFS.
+const MDP: &str = "mdp-fictif-maitre-1";
+const MDP_NOUVEAU: &str = "mdp-fictif-maitre-2";
+const MDP_FAUX: &str = "mdp-fictif-faux";
+const VALEUR_A: &str = "valeur-fictive-a";
+const VALEUR_B: &str = "valeur-fictive-b";
+const VALEUR_C: &str = "valeur-fictive-c";
+// Les fichiers d'`importer` : le retour à la ligne final, le `\r` et les octets non-texte restent tels quels.
+const IMPORT_1: &[u8] = b"valeur-fictive-import-1\n";
+const IMPORT_2: &[u8] = b"valeur-fictive-import-2";
+const IMPORT_3: &[u8] = b"\0\xffvaleur-fictive-import-3\r\n";
+
+/// Tout ce qui ne doit JAMAIS sortir sur stdout ou stderr (le cœur de chaque valeur ci-dessus).
+const FICTIFS: &[&str] = &[
+    MDP,
+    MDP_NOUVEAU,
+    MDP_FAUX,
+    VALEUR_A,
+    VALEUR_B,
+    VALEUR_C,
+    "valeur-fictive-import",
+];
+
+/// Le texte d'erreur d'un mauvais mot de passe (`Display` de `Erreur::Dechiffrement`).
+const MESSAGE_MAUVAIS_MDP: &str = "mot de passe incorrect, ou fichier du coffre abîmé";
+
+/// Un dossier de test unique (pid + compteur + nom du test), effacé à la fin grâce à `Drop`.
+struct Bac(PathBuf);
+
+impl Bac {
+    fn nouveau(test: &str) -> Bac {
+        // `static` + atomique : un compteur partagé par les tests qui tournent en parallèle.
+        static COMPTEUR: AtomicUsize = AtomicUsize::new(0);
+        let n = COMPTEUR.fetch_add(1, Ordering::Relaxed);
+        let chemin = std::env::temp_dir().join(format!(
+            "coffre-commandes-{}-{n}-{test}",
+            std::process::id()
+        ));
+        fs::create_dir(&chemin).unwrap();
+        Bac(chemin)
+    }
+
+    /// Le chemin du coffre du test (passé au binaire par `COFFRE_FICHIER`).
+    fn coffre(&self) -> PathBuf {
+        self.0.join("coffre.chiffre")
+    }
+
+    /// La commande `coffre <arguments>`, prête à lancer : saisies lues sur l'entrée standard, coffre du
+    /// bac, Argon2 au minimum. Les variables qui pourraient venir de l'environnement du conteneur sont
+    /// retirées : un test ne doit jamais toucher un vrai dossier de secrets.
+    fn commande(&self, arguments: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_coffre"));
+        c.arg("--mot-de-passe-stdin")
+            .args(arguments)
+            .env("COFFRE_FICHIER", self.coffre())
+            .env("COFFRE_PARAMETRES_ESSAI", "1")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("COFFRE_ESSAI_ARRET_AVANT_REMPLACEMENT");
+        c
+    }
+
+    /// Lance `coffre <arguments>` en lui donnant `entree` sur l'entrée standard (une ligne par question).
+    fn lancer(&self, arguments: &[&str], entree: &str) -> Output {
+        executer(self.commande(arguments), entree)
+    }
+
+    /// Comme `lancer`, et exige le succès (code 0).
+    fn reussir(&self, arguments: &[&str], entree: &str) -> Output {
+        let sortie = self.lancer(arguments, entree);
+        assert_eq!(
+            code(&sortie),
+            Some(0),
+            "{arguments:?} : {}",
+            erreur(&sortie)
+        );
+        sortie
+    }
+
+    /// Crée le coffre du bac avec `MDP`.
+    fn init(&self) {
+        self.reussir(&["init"], &format!("{MDP}\n{MDP}\n"));
+    }
+
+    /// Déchiffre le coffre dans le test, avec la bibliothèque (sans passer par le binaire).
+    fn ouvrir(&self, mdp: &str) -> Result<Entrees, Erreur> {
+        let octets = fs::read(self.coffre()).unwrap();
+        crypto::ouvrir(mdp.as_bytes(), &octets).map(|(entrees, _cle, _entete)| entrees)
+    }
+
+    /// Les couples (nom, valeur) du coffre, ouvert avec `MDP`.
+    fn valeurs(&self) -> Vec<(String, Vec<u8>)> {
+        valeurs(&self.ouvrir(MDP).unwrap())
+    }
+}
+
+impl Drop for Bac {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Lance la commande, écrit `entree` sur son entrée standard, attend la fin, et vérifie qu'AUCUNE valeur
+/// fictive ni aucun mot de passe fictif n'apparaît sur stdout ou stderr (règle n° 9 : dans tous les tests).
+fn executer(mut commande: Command, entree: &str) -> Output {
+    let mut enfant = commande
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Le processus peut s'arrêter sans tout lire (erreur d'usage) : l'écriture peut alors échouer, c'est
+    // normal. `take` reprend le tube pour le fermer à la fin du bloc : le processus voit la fin des données.
+    {
+        let mut tube = enfant.stdin.take().unwrap();
+        let _ = tube.write_all(entree.as_bytes());
+    }
+    let sortie = enfant.wait_with_output().unwrap();
+    aucune_fuite(&sortie, FICTIFS);
+    sortie
+}
+
+/// Vérifie qu'aucun des `interdits` n'apparaît sur stdout ni sur stderr.
+fn aucune_fuite(sortie: &Output, interdits: &[&str]) {
+    let tout = format!("{}{}", texte(&sortie.stdout), texte(&sortie.stderr));
+    for interdit in interdits {
+        assert!(
+            !tout.contains(interdit),
+            "fuite de {interdit:?} dans : {tout}"
+        );
+    }
+}
+
+fn texte(octets: &[u8]) -> String {
+    String::from_utf8_lossy(octets).into_owned()
+}
+
+fn erreur(sortie: &Output) -> String {
+    texte(&sortie.stderr)
+}
+
+/// Le code de sortie (`None` si le processus a été tué par un signal).
+fn code(sortie: &Output) -> Option<i32> {
+    sortie.status.code()
+}
+
+/// Une liste de secrets en couples (nom, octets), comparables avec `assert_eq!` (`Secret` ne l'est pas).
+fn valeurs(entrees: &Entrees) -> Vec<(String, Vec<u8>)> {
+    entrees
+        .iter()
+        .map(|(nom, secret)| (nom.clone(), secret.exposer().to_vec()))
+        .collect()
+}
+
+fn couple(nom: &str, valeur: &[u8]) -> (String, Vec<u8>) {
+    (nom.to_string(), valeur.to_vec())
+}
+
+/// Les 9 bits de droits (`rwxrwxrwx`), sans suivre un lien symbolique.
+fn droits(chemin: &Path) -> u32 {
+    fs::symlink_metadata(chemin).unwrap().permissions().mode() & 0o777
+}
+
+/// Les noms d'un dossier, triés.
+fn noms(dossier: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dossier)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+// --- 1. init ---
+
+#[test]
+fn init_cree_un_coffre_600_vide_et_refuse_d_ecraser() {
+    let bac = Bac::nouveau("init");
+    bac.init();
+    assert_eq!(droits(&bac.coffre()), 0o600);
+    assert!(bac.ouvrir(MDP).unwrap().is_empty());
+    let avant = fs::read(bac.coffre()).unwrap();
+
+    let second = bac.lancer(&["init"], &format!("{MDP_NOUVEAU}\n{MDP_NOUVEAU}\n"));
+    assert_eq!(code(&second), Some(2), "{}", erreur(&second));
+    assert!(
+        erreur(&second).starts_with("coffre : "),
+        "{}",
+        erreur(&second)
+    );
+    assert_eq!(
+        fs::read(bac.coffre()).unwrap(),
+        avant,
+        "premier coffre intact"
+    );
+}
+
+#[test]
+fn init_refuse_deux_saisies_differentes_ou_vides() {
+    let bac = Bac::nouveau("init_saisies");
+    for entree in [format!("{MDP}\n{MDP_FAUX}\n"), "\n\n".to_string()] {
+        let sortie = bac.lancer(&["init"], &entree);
+        assert_eq!(code(&sortie), Some(2), "{entree:?} : {}", erreur(&sortie));
+        assert!(!bac.coffre().exists(), "aucun coffre créé");
+    }
+}
+
+// --- 2. ajouter, generer, lister, supprimer ---
+
+#[test]
+fn ajouter_generer_lister_supprimer() {
+    let bac = Bac::nouveau("cycle");
+    bac.init();
+    bac.reussir(&["ajouter", "beta"], &format!("{MDP}\n{VALEUR_B}\n"));
+    bac.reussir(&["ajouter", "alpha"], &format!("{MDP}\n{VALEUR_A}\n"));
+    bac.reussir(&["generer", "gamma"], &format!("{MDP}\n"));
+    let liste = bac.reussir(&["lister"], &format!("{MDP}\n"));
+    assert_eq!(texte(&liste.stdout), "alpha\nbeta\ngamma\n");
+
+    bac.reussir(&["supprimer", "beta"], &format!("{MDP}\n"));
+    let liste = bac.reussir(&["lister"], &format!("{MDP}\n"));
+    assert_eq!(texte(&liste.stdout), "alpha\ngamma\n");
+    assert_eq!(bac.valeurs()[0], couple("alpha", VALEUR_A.as_bytes()));
+    assert_eq!(
+        droits(&bac.coffre()),
+        0o600,
+        "toujours 600 après réécriture"
+    );
+}
+
+#[test]
+fn ajouter_un_nom_existant_exige_remplacer() {
+    let bac = Bac::nouveau("remplacer");
+    bac.init();
+    bac.reussir(&["ajouter", "alpha"], &format!("{MDP}\n{VALEUR_A}\n"));
+
+    let refus = bac.lancer(&["ajouter", "alpha"], &format!("{MDP}\n{VALEUR_C}\n"));
+    assert_eq!(code(&refus), Some(2), "{}", erreur(&refus));
+    assert_eq!(bac.valeurs(), [couple("alpha", VALEUR_A.as_bytes())]);
+
+    bac.reussir(
+        &["ajouter", "alpha", "--remplacer"],
+        &format!("{MDP}\n{VALEUR_C}\n"),
+    );
+    assert_eq!(bac.valeurs(), [couple("alpha", VALEUR_C.as_bytes())]);
+}
+
+#[test]
+fn ajouter_refuse_un_nom_invalide_ou_une_valeur_vide() {
+    let bac = Bac::nouveau("ajouter_refus");
+    bac.init();
+    for (nom, entree) in [
+        ("Nom.txt", format!("{MDP}\n{VALEUR_A}\n")),
+        ("../x", format!("{MDP}\n{VALEUR_A}\n")),
+        ("vide", format!("{MDP}\n\n")),
+    ] {
+        let sortie = bac.lancer(&["ajouter", nom], &entree);
+        assert_eq!(code(&sortie), Some(2), "{nom} : {}", erreur(&sortie));
+    }
+    assert!(bac.valeurs().is_empty());
+}
+
+#[test]
+fn supprimer_un_nom_absent_echoue() {
+    let bac = Bac::nouveau("supprimer_absent");
+    bac.init();
+    let sortie = bac.lancer(&["supprimer", "absent"], &format!("{MDP}\n"));
+    assert_eq!(code(&sortie), Some(2), "{}", erreur(&sortie));
+}
+
+// --- 3. generer ---
+
+#[test]
+fn generer_64_hexadecimaux_differents_jamais_affiches() {
+    let bac = Bac::nouveau("generer");
+    bac.init();
+    let sorties = [
+        bac.reussir(&["generer", "un"], &format!("{MDP}\n")),
+        bac.reussir(&["generer", "deux"], &format!("{MDP}\n")),
+    ];
+    let v = bac.valeurs();
+    assert_eq!(v.len(), 2);
+    for (nom, valeur) in &v {
+        assert_eq!(valeur.len(), 64, "{nom}");
+        assert!(
+            valeur
+                .iter()
+                .all(|o| matches!(o, b'0'..=b'9' | b'a'..=b'f')),
+            "{nom} : pas de l'hexadécimal minuscule"
+        );
+    }
+    assert_ne!(v[0].1, v[1].1, "deux tirages différents");
+    // Les valeurs tirées ne sont connues qu'ici : on vérifie à part qu'elles ne sont jamais sorties.
+    let tirees: Vec<String> = v.iter().map(|(_, o)| texte(o)).collect();
+    let tirees: Vec<&str> = tirees.iter().map(String::as_str).collect();
+    for sortie in &sorties {
+        aucune_fuite(sortie, &tirees);
+    }
+
+    // Comme `ajouter` : un nom existant exige `--remplacer`.
+    let refus = bac.lancer(&["generer", "un"], &format!("{MDP}\n"));
+    assert_eq!(code(&refus), Some(2), "{}", erreur(&refus));
+    assert_eq!(bac.valeurs(), v);
+    bac.reussir(&["generer", "un", "--remplacer"], &format!("{MDP}\n"));
+    let apres = bac.valeurs();
+    assert_ne!(apres[1].1, v[1].1, "« un » a une nouvelle valeur");
+    assert_eq!(apres[0], v[0], "« deux » n'a pas bougé");
+}
+
+// --- 4. changer-mot-de-passe ---
+
+#[test]
+fn changer_mot_de_passe_change_le_sel_et_garde_le_contenu() {
+    let bac = Bac::nouveau("changer");
+    bac.init();
+    bac.reussir(&["ajouter", "alpha"], &format!("{MDP}\n{VALEUR_A}\n"));
+    bac.reussir(&["ajouter", "beta"], &format!("{MDP}\n{VALEUR_B}\n"));
+    let avant = bac.valeurs();
+    let sel_avant = fs::read(bac.coffre()).unwrap()[19..35].to_vec();
+
+    // Confirmation différente : refus, rien ne change.
+    let refus = bac.lancer(
+        &["changer-mot-de-passe"],
+        &format!("{MDP}\n{MDP_NOUVEAU}\n{MDP_FAUX}\n"),
+    );
+    assert_eq!(code(&refus), Some(2), "{}", erreur(&refus));
+    assert_eq!(bac.valeurs(), avant);
+
+    bac.reussir(
+        &["changer-mot-de-passe"],
+        &format!("{MDP}\n{MDP_NOUVEAU}\n{MDP_NOUVEAU}\n"),
+    );
+    let octets = fs::read(bac.coffre()).unwrap();
+    assert_ne!(octets[19..35], sel_avant[..], "nouveau sel");
+    assert_eq!(bac.ouvrir(MDP).err(), Some(Erreur::Dechiffrement));
+    assert_eq!(valeurs(&bac.ouvrir(MDP_NOUVEAU).unwrap()), avant);
+    // Avec COFFRE_PARAMETRES_ESSAI, les paramètres neufs sont ceux d'essai (le minimum des bornes).
+    let essai = Parametres {
+        m: M_MIN,
+        t: T_MIN,
+        p: P_MIN,
+    };
+    assert_eq!(Entete::lire(&octets).unwrap().parametres, essai);
+    // Par le binaire aussi : l'ancien est refusé, le nouveau ouvre.
+    let ancien = bac.lancer(&["lister"], &format!("{MDP}\n"));
+    assert_eq!(code(&ancien), Some(2));
+    bac.reussir(&["lister"], &format!("{MDP_NOUVEAU}\n"));
+}
+
+// --- 5. importer ---
+
+/// Un dossier d'import avec les trois fichiers fictifs.
+fn dossier_d_import(bac: &Bac) -> PathBuf {
+    let d = bac.0.join("anciens");
+    fs::create_dir(&d).unwrap();
+    fs::write(d.join("alpha"), IMPORT_1).unwrap();
+    fs::write(d.join("beta_2"), IMPORT_2).unwrap();
+    fs::write(d.join("gamma"), IMPORT_3).unwrap();
+    d
+}
+
+/// Lance `importer <dossier>` avec `MDP`.
+fn importer(bac: &Bac, dossier: &Path) -> Output {
+    bac.lancer(
+        &["importer", dossier.to_str().unwrap()],
+        &format!("{MDP}\n"),
+    )
+}
+
+#[test]
+fn importer_reprend_chaque_fichier_octet_pour_octet() {
+    let bac = Bac::nouveau("importer");
+    bac.init();
+    let d = dossier_d_import(&bac);
+    let sortie = importer(&bac, &d);
+    assert_eq!(code(&sortie), Some(0), "{}", erreur(&sortie));
+    assert_eq!(
+        bac.valeurs(),
+        [
+            couple("alpha", IMPORT_1),
+            couple("beta_2", IMPORT_2),
+            couple("gamma", IMPORT_3),
+        ]
+    );
+    // Les fichiers d'origine ne sont pas touchés.
+    assert_eq!(noms(&d), ["alpha", "beta_2", "gamma"]);
+    assert_eq!(fs::read(d.join("alpha")).unwrap(), IMPORT_1);
+}
+
+#[test]
+fn importer_est_tout_ou_rien_sur_un_nom_invalide() {
+    let bac = Bac::nouveau("importer_nom");
+    bac.init();
+    let d = dossier_d_import(&bac);
+    fs::write(d.join("Nom.txt"), b"valeur-fictive-import-4").unwrap();
+    let sortie = importer(&bac, &d);
+    assert_eq!(code(&sortie), Some(2), "{}", erreur(&sortie));
+    assert!(bac.valeurs().is_empty(), "rien d'importé");
+}
+
+#[test]
+fn importer_est_tout_ou_rien_sur_un_nom_deja_present() {
+    let bac = Bac::nouveau("importer_present");
+    bac.init();
+    bac.reussir(&["ajouter", "gamma"], &format!("{MDP}\n{VALEUR_A}\n"));
+    let d = dossier_d_import(&bac);
+    let sortie = importer(&bac, &d);
+    assert_eq!(code(&sortie), Some(2), "{}", erreur(&sortie));
+    assert_eq!(bac.valeurs(), [couple("gamma", VALEUR_A.as_bytes())]);
+}
+
+#[test]
+fn importer_refuse_un_lien_symbolique_ou_un_sous_dossier() {
+    let bac = Bac::nouveau("importer_lien");
+    bac.init();
+    let d = dossier_d_import(&bac);
+    symlink(d.join("alpha"), d.join("lien")).unwrap();
+    let sortie = importer(&bac, &d);
+    assert_eq!(code(&sortie), Some(2), "{}", erreur(&sortie));
+    assert!(bac.valeurs().is_empty());
+
+    fs::remove_file(d.join("lien")).unwrap();
+    fs::create_dir(d.join("sous_dossier")).unwrap();
+    let sortie = importer(&bac, &d);
+    assert_eq!(code(&sortie), Some(2), "{}", erreur(&sortie));
+    assert!(bac.valeurs().is_empty());
+}
+
+// --- 6. atomicité ---
+
+#[test]
+fn un_arret_avant_le_remplacement_laisse_l_ancien_coffre_intact() {
+    let bac = Bac::nouveau("atomicite");
+    bac.init();
+    bac.reussir(&["ajouter", "alpha"], &format!("{MDP}\n{VALEUR_A}\n"));
+    let avant = fs::read(bac.coffre()).unwrap();
+
+    let mut c = bac.commande(&["ajouter", "beta"]);
+    c.env("COFFRE_ESSAI_ARRET_AVANT_REMPLACEMENT", "1");
+    let sortie = executer(c, &format!("{MDP}\n{VALEUR_B}\n"));
+    // `abort` : le processus meurt par le signal SIGABRT (6 sous Linux), sans code de sortie.
+    assert_eq!(sortie.status.signal(), Some(6), "{sortie:?}");
+
+    assert_eq!(
+        fs::read(bac.coffre()).unwrap(),
+        avant,
+        "ancien coffre intact"
+    );
+    assert_eq!(bac.valeurs(), [couple("alpha", VALEUR_A.as_bytes())]);
+    // Preuve que l'arrêt a eu lieu APRÈS l'écriture complète du temporaire : il est resté (caché, à côté
+    // du coffre) et il se déchiffre en entier, avec le nouveau secret.
+    let temporaire = noms(&bac.0)
+        .into_iter()
+        .find(|n| n.starts_with(".coffre.chiffre.tmp-"))
+        .expect("le temporaire de l'écriture interrompue");
+    let octets = fs::read(bac.0.join(temporaire)).unwrap();
+    let (nouveau, _, _) = crypto::ouvrir(MDP.as_bytes(), &octets).unwrap();
+    assert_eq!(valeurs(&nouveau).len(), 2);
+}
+
+// --- 7. environnement, droits, usage ---
+
+#[test]
+fn sans_coffre_fichier_le_message_est_clair() {
+    let bac = Bac::nouveau("sans_variable");
+    let mut c = bac.commande(&["lister"]);
+    c.env_remove("COFFRE_FICHIER");
+    let sortie = executer(c, &format!("{MDP}\n"));
+    assert_eq!(code(&sortie), Some(2));
+    assert!(
+        erreur(&sortie).contains("COFFRE_FICHIER"),
+        "{}",
+        erreur(&sortie)
+    );
+}
+
+#[test]
+fn un_coffre_en_644_est_refuse() {
+    let bac = Bac::nouveau("coffre_644");
+    bac.init();
+    fs::set_permissions(bac.coffre(), fs::Permissions::from_mode(0o644)).unwrap();
+    let sortie = bac.lancer(&["lister"], &format!("{MDP}\n"));
+    assert_eq!(code(&sortie), Some(2));
+    assert!(erreur(&sortie).contains("600"), "{}", erreur(&sortie));
+}
+
+#[test]
+fn une_erreur_d_usage_rend_1_et_affiche_l_aide() {
+    let bac = Bac::nouveau("usage");
+    for arguments in [
+        &["inconnue"][..],
+        &[],
+        &["ajouter"],
+        &["supprimer"],
+        &["importer"],
+        &["ajouter", "a", "--autre"],
+        &["lister", "en-trop"],
+    ] {
+        let sortie = bac.lancer(arguments, "");
+        assert_eq!(code(&sortie), Some(1), "{arguments:?}");
+        assert!(erreur(&sortie).contains("usage"), "{arguments:?}");
+    }
+    let aide = bac.lancer(&["aide"], "");
+    assert_eq!(code(&aide), Some(0));
+    assert!(texte(&aide.stdout).contains("usage"));
+}
+
+// --- 8. mauvais mot de passe ---
+
+#[test]
+fn un_mauvais_mot_de_passe_est_refuse() {
+    let bac = Bac::nouveau("mauvais");
+    bac.init();
+    bac.reussir(&["ajouter", "alpha"], &format!("{MDP}\n{VALEUR_A}\n"));
+    let avant = fs::read(bac.coffre()).unwrap();
+    for arguments in [&["lister"][..], &["supprimer", "alpha"]] {
+        let sortie = bac.lancer(arguments, &format!("{MDP_FAUX}\n"));
+        assert_eq!(code(&sortie), Some(2));
+        // La dernière ligne de stderr (avant elle : la question, écrite en mode `--mot-de-passe-stdin`).
+        assert_eq!(
+            erreur(&sortie).lines().last(),
+            Some(format!("coffre : {MESSAGE_MAUVAIS_MDP}").as_str())
+        );
+    }
+    assert_eq!(fs::read(bac.coffre()).unwrap(), avant);
+}
+
+// Garde-fou de l'aide commune : elle voit bien une fuite quand il y en a une.
+#[test]
+#[should_panic(expected = "fuite")]
+fn aucune_fuite_voit_une_fuite() {
+    let sortie = Command::new("echo").arg(VALEUR_A).output().unwrap();
+    aucune_fuite(&sortie, FICTIFS);
+}

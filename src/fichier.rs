@@ -1,6 +1,6 @@
 //! Le fichier du coffre sur le disque : son chemin, sa lecture, son écriture atomique en `600` (V0.2).
-//! Utilisé par : plus tard `main.rs` (les commandes `init`, `ajouter`, `deverrouiller`…), qui passe ici les
-//! octets déjà chiffrés par `crypto.rs`.
+//! Utilisé par : les commandes (`commandes.rs` : `init`, `ajouter`…), qui passent ici les octets déjà
+//! chiffrés par `crypto.rs`.
 //! Ne chiffre rien et ne regarde pas le contenu : il lit et écrit des octets opaques, en vérifiant le
 //! chemin (D13 : variable `COFFRE_FICHIER`, chemin absolu), les droits (`600`) et l'atomicité (D14).
 
@@ -156,6 +156,16 @@ fn ecrire_temporaire(temporaire: &Path, octets: &[u8]) -> Result<(), Erreur> {
 
 /// Pose le temporaire, déjà complet sur le disque, au nom de la cible, en une seule opération.
 fn poser(temporaire: &Path, chemin: &Path, ecraser: bool) -> Result<(), Erreur> {
+    // Point d'arrêt de TEST, pour prouver l'atomicité (test `un_arret_avant_le_remplacement…` de
+    // `tests/commandes.rs`) : le temporaire est complet sur le disque, la cible pas encore remplacée ; on
+    // meurt ici, comme lors d'une coupure de courant. `abort` tue le processus sur-le-champ, sans rien
+    // nettoyer (le temporaire reste, c'est voulu).
+    // `#[cfg(debug_assertions)]` : ces lignes n'existent que dans un build de développement (`cargo
+    // build`, `cargo test`). Le compilateur les retire du build `--release`, celui que Piotr installe.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("COFFRE_ESSAI_ARRET_AVANT_REMPLACEMENT").is_some() {
+        std::process::abort();
+    }
     if ecraser {
         // `rename` remplace la cible de façon atomique (garanti par POSIX) : tout lecteur voit l'ancien
         // fichier ou le nouveau, jamais un entre-deux. Il refuse de remplacer un dossier.

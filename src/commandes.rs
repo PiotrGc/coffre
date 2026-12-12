@@ -1,0 +1,411 @@
+//! Les commandes de `coffre` (V0.2) : `init`, `ajouter`, `generer`, `lister`, `supprimer`,
+//! `changer-mot-de-passe`, `importer`. Chacune demande ce qu'il faut, appelle la bibliothèque, écrit le
+//! coffre.
+//! Utilisé par : `main.rs`, qui lit les arguments et appelle ici la fonction de la commande.
+//! Ne lit pas les arguments (c'est `main.rs`), ne chiffre rien lui-même (c'est `crypto.rs`), n'écrit le
+//! coffre que par `fichier.rs`.
+//!
+//! Règle de sécurité de tout le module : un mot de passe ou une valeur saisie vit dans un `Zeroizing` (effacé
+//! à la libération) ou dans un `Secret` ; aucun message ne contient jamais une valeur ni un mot de passe.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+// `AsFd` : emprunter le descripteur de fichier (le numéro du noyau) de l'entrée standard.
+use std::os::fd::AsFd;
+// `custom_flags` : passer à `open(2)` un drapeau que la bibliothèque standard n'a pas (`O_NOFOLLOW`).
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
+
+use crate::contenu::{Entrees, VALEUR_MAX};
+use crate::crypto::{self, Cle};
+use crate::entete::{Entete, Parametres, TAILLE_SEL};
+use crate::erreur::Erreur;
+use crate::fichier;
+use crate::nom;
+use crate::secret::Secret;
+
+/// Octets tirés au hasard par `generer` : 32 octets = 256 bits, écrits en 64 caractères hexadécimaux.
+pub const OCTETS_GENERES: usize = 32;
+
+/// Les réglages d'Argon2id d'essai : le minimum des bornes (64 MiB, 1 passe, 1 voie). Ils ne protègent
+/// rien : seulement les coffres fictifs des tests. N'existe que dans le build de développement.
+#[cfg(debug_assertions)]
+const PARAMETRES_ESSAI: Parametres = Parametres {
+    m: crate::entete::M_MIN,
+    t: crate::entete::T_MIN,
+    p: crate::entete::P_MIN,
+};
+
+/// Où lire les mots de passe et les valeurs.
+#[derive(Clone, Copy)]
+pub enum Saisie {
+    /// Le terminal, sans écho : ce qu'on tape ne s'affiche pas (crate `rpassword`). Le cas normal.
+    Terminal,
+    /// L'entrée standard, une ligne par question, dans l'ordre des questions (option
+    /// `--mot-de-passe-stdin`, pour les tests).
+    EntreeStandard,
+}
+
+impl Saisie {
+    /// Pose `question` et rend la réponse, sans le retour à la ligne final.
+    /// Erreurs : `Systeme` si la lecture échoue (pas de terminal, par exemple), `Refus` (voir
+    /// `lire_une_ligne`).
+    fn demander(self, question: &str) -> Result<Zeroizing<Vec<u8>>, Erreur> {
+        match self {
+            Saisie::Terminal => {
+                // `rpassword::prompt_password` (7.5) : ouvre le terminal (`/dev/tty`), y écrit la question,
+                // coupe l'écho, lit jusqu'à Entrée, remet le terminal comme avant, rend un `String`.
+                let texte = rpassword::prompt_password(question).map_err(echec_saisie)?;
+                // `into_bytes` garde la même mémoire (aucune copie) ; le `Zeroizing` l'effacera.
+                Ok(Zeroizing::new(texte.into_bytes()))
+            }
+            Saisie::EntreeStandard => {
+                // La question sur stderr : stdout reste réservé au résultat (`lister`).
+                eprintln!("{question}");
+                lire_une_ligne()
+            }
+        }
+    }
+}
+
+/// Lit une ligne sur l'entrée standard, octet par octet, dans un tampon réservé une fois pour toutes.
+///
+/// Pourquoi pas `io::stdin().read_line` : `stdin()` garde un tampon caché de 8 KiB, qui contiendrait une
+/// copie des réponses et ne serait jamais effacé. Ici on lit directement le descripteur 0, un octet à la
+/// fois : on ne lit jamais au-delà du `\n`, et aucune copie ne reste ailleurs que dans `ligne`.
+/// Pourquoi réserver `VALEUR_MAX` d'avance : un `Vec` qui grandit se réalloue et laisse l'ancienne copie
+/// derrière lui, jamais effacée. Celui-ci ne grandit jamais.
+/// Erreurs : `Refus` si la ligne dépasse 64 KiB ou si l'entrée est finie avant la réponse ; `Systeme`.
+fn lire_une_ligne() -> Result<Zeroizing<Vec<u8>>, Erreur> {
+    // `as_fd` emprunte le descripteur 0, `try_clone_to_owned` le duplique (`dup(2)`) : un `File` qui
+    // partage la position de lecture de l'entrée standard, et qu'on peut lire sans tampon.
+    let mut entree = File::from(
+        io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(echec_saisie)?,
+    );
+    let mut ligne = Zeroizing::new(Vec::with_capacity(VALEUR_MAX));
+    let mut octet = Zeroizing::new([0u8; 1]);
+    loop {
+        // `read` rend le nombre d'octets lus : 0 = fin des données (tube fermé).
+        if entree.read(&mut octet[..]).map_err(echec_saisie)? == 0 {
+            if ligne.is_empty() {
+                return Err(Erreur::Refus("entrée standard terminée avant la réponse"));
+            }
+            return Ok(ligne);
+        }
+        if octet[0] == b'\n' {
+            return Ok(ligne);
+        }
+        if ligne.len() == VALEUR_MAX {
+            return Err(Erreur::Refus("saisie de plus de 64 KiB"));
+        }
+        ligne.push(octet[0]);
+    }
+}
+
+/// Demande un NOUVEAU mot de passe maître deux fois. Refuse s'il est vide ou si les deux saisies diffèrent
+/// (une faute de frappe invisible, sans écho, rendrait le coffre impossible à rouvrir).
+fn nouveau_mot_de_passe(
+    saisie: Saisie,
+    question: &str,
+    confirmation: &str,
+) -> Result<Zeroizing<Vec<u8>>, Erreur> {
+    let premier = saisie.demander(question)?;
+    let second = saisie.demander(confirmation)?;
+    if premier.is_empty() {
+        return Err(Erreur::Refus("mot de passe vide"));
+    }
+    if *premier != *second {
+        return Err(Erreur::Refus("les deux saisies du mot de passe diffèrent"));
+    }
+    Ok(premier)
+}
+
+/// Les réglages d'Argon2id d'un coffre NEUF (`init`, `changer-mot-de-passe`) : `crypto::PARAMETRES`.
+/// Les autres commandes relisent ceux de l'en-tête du fichier.
+pub fn parametres_neufs() -> Parametres {
+    // `#[cfg(debug_assertions)]` : ce bloc n'existe que dans le build de développement (`cargo build`,
+    // `cargo test`). Le build `--release`, celui que Piotr installe, ne le contient pas : la variable n'y a
+    // aucun effet. Avec la variable, les tests créent des coffres à 64 MiB au lieu de 2 GiB (et ~50 ms au
+    // lieu de 2 s) : des dizaines de tests peuvent tourner en parallèle.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("COFFRE_PARAMETRES_ESSAI").is_some() {
+        return PARAMETRES_ESSAI;
+    }
+    crypto::PARAMETRES
+}
+
+/// Dérive la clé d'un NOUVEAU mot de passe avec un sel donné et les réglages neufs, puis chiffre `entrees`.
+/// Sortie : le fichier complet, prêt à écrire. Utilisé par `init` et `changer-mot-de-passe`.
+fn chiffrer_avec(mdp: &[u8], sel: &[u8; TAILLE_SEL], entrees: &Entrees) -> Result<Vec<u8>, Erreur> {
+    let parametres = parametres_neufs();
+    let cle = crypto::deriver(mdp, sel, &parametres)?;
+    crypto::chiffrer(&cle, &parametres, sel, entrees)
+}
+
+/// Un coffre ouvert : son chemin, sa liste, sa clé et son en-tête. Garder la clé et l'en-tête permet de
+/// le réécrire avec la même clé et le même sel, sans relancer Argon2 (décision D7).
+struct Ouvert {
+    chemin: PathBuf,
+    entrees: Entrees,
+    cle: Cle,
+    entete: Entete,
+}
+
+/// Ouvre le coffre de `COFFRE_FICHIER` : lit le fichier, PUIS demande le mot de passe maître (un fichier
+/// absent ou mal protégé est refusé avant qu'on tape quoi que ce soit), puis déchiffre.
+/// Erreurs : celles de `fichier::chemin_depuis_env`, `fichier::lire`, de la saisie et de `crypto::ouvrir`.
+fn ouvrir(saisie: Saisie) -> Result<Ouvert, Erreur> {
+    let chemin = fichier::chemin_depuis_env()?;
+    let octets = fichier::lire(&chemin)?;
+    let mdp = saisie.demander("Mot de passe maître : ")?;
+    let (entrees, cle, entete) = crypto::ouvrir(&mdp, &octets)?;
+    Ok(Ouvert {
+        chemin,
+        entrees,
+        cle,
+        entete,
+    })
+}
+
+impl Ouvert {
+    /// Rechiffre la liste avec la même clé, les mêmes réglages et le même sel (un nonce neuf est tiré par
+    /// `chiffrer`), puis remplace le fichier de façon atomique.
+    fn enregistrer(&self) -> Result<(), Erreur> {
+        let octets = crypto::chiffrer(
+            &self.cle,
+            &self.entete.parametres,
+            &self.entete.sel,
+            &self.entrees,
+        )?;
+        fichier::ecrire(&self.chemin, &octets)
+    }
+
+    /// Refuse un nom déjà présent, sauf si l'utilisateur a demandé `--remplacer`.
+    fn refuser_si_present(&self, nom: &str, remplacer: bool) -> Result<(), Erreur> {
+        if self.entrees.contains_key(nom) && !remplacer {
+            return Err(Erreur::Refus(
+                "ce secret existe déjà (ajoute --remplacer pour le remplacer)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `coffre init` : crée un coffre vide, protégé par un nouveau mot de passe maître.
+/// Erreurs : coffre déjà existant (`Fichier`), saisies vides ou différentes (`Refus`), celles d'Argon2 et
+/// de l'écriture.
+pub fn init(saisie: Saisie) -> Result<(), Erreur> {
+    let chemin = fichier::chemin_depuis_env()?;
+    // Refus précoce, avant de faire taper deux fois le mot de passe. `fichier::creer` refuse aussi, sans
+    // fenêtre de course : c'est lui la vraie garantie de ne jamais écraser un coffre.
+    if fs::symlink_metadata(&chemin).is_ok() {
+        return Err(Erreur::Fichier("le coffre existe déjà"));
+    }
+    let mdp = nouveau_mot_de_passe(
+        saisie,
+        "Nouveau mot de passe maître : ",
+        "Nouveau mot de passe maître (encore) : ",
+    )?;
+    // Sécurité : un sel neuf, tiré au hasard, pour chaque coffre.
+    let octets = chiffrer_avec(&mdp, &crypto::nouveau_sel()?, &Entrees::new())?;
+    fichier::creer(&chemin, &octets)
+}
+
+/// `coffre ajouter <nom> [--remplacer]` : enregistre une valeur tapée sans écho.
+/// Erreurs : nom invalide, coffre illisible ou mauvais mot de passe, nom déjà présent sans `remplacer`,
+/// valeur vide.
+pub fn ajouter(saisie: Saisie, nom: &str, remplacer: bool) -> Result<(), Erreur> {
+    nom::valider(nom)?;
+    let mut coffre = ouvrir(saisie)?;
+    // Avant de demander la valeur : on ne fait pas taper un secret pour le refuser ensuite.
+    coffre.refuser_si_present(nom, remplacer)?;
+    let valeur = saisie.demander("Valeur du secret : ")?;
+    if valeur.is_empty() {
+        return Err(Erreur::Refus("valeur vide"));
+    }
+    coffre
+        .entrees
+        .insert(nom.to_string(), Secret::copier(&valeur));
+    coffre.enregistrer()
+}
+
+/// `coffre generer <nom> [--remplacer]` : comme `ajouter`, mais la valeur est tirée au hasard
+/// (`OCTETS_GENERES` octets, écrits en hexadécimal minuscule). Elle n'est JAMAIS affichée : on la lira
+/// dans le tmpfs après `deverrouiller`.
+pub fn generer(saisie: Saisie, nom: &str, remplacer: bool) -> Result<(), Erreur> {
+    nom::valider(nom)?;
+    let mut coffre = ouvrir(saisie)?;
+    coffre.refuser_si_present(nom, remplacer)?;
+    let octets = crypto::octets_au_hasard::<OCTETS_GENERES>()?;
+    let valeur = en_hexadecimal(&octets[..]);
+    coffre
+        .entrees
+        .insert(nom.to_string(), Secret::copier(&valeur));
+    coffre.enregistrer()
+}
+
+/// Écrit des octets en hexadécimal minuscule (2 caractères par octet : `0x9f` → `9f`), dans un tampon
+/// réservé à sa taille finale (aucune réallocation) et effacé à la libération.
+fn en_hexadecimal(octets: &[u8]) -> Zeroizing<Vec<u8>> {
+    const CHIFFRES: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = Zeroizing::new(Vec::with_capacity(octets.len() * 2));
+    for o in octets {
+        // `>> 4` : les 4 bits de gauche ; `& 0x0f` : les 4 bits de droite. Chacun vaut de 0 à 15.
+        hex.push(CHIFFRES[usize::from(o >> 4)]);
+        hex.push(CHIFFRES[usize::from(o & 0x0f)]);
+    }
+    hex
+}
+
+/// `coffre lister` : les noms des secrets, un par ligne, triés (la `BTreeMap` les garde triés). Jamais
+/// les valeurs.
+pub fn lister(saisie: Saisie) -> Result<(), Erreur> {
+    let coffre = ouvrir(saisie)?;
+    // `writeln!` plutôt que `println!` : `println!` panique si la sortie est fermée (`coffre lister | head`).
+    let mut sortie = io::stdout().lock();
+    for nom in coffre.entrees.keys() {
+        writeln!(sortie, "{nom}").map_err(|e| Erreur::Systeme {
+            action: "écrire la liste",
+            genre: e.kind(),
+        })?;
+    }
+    Ok(())
+}
+
+/// `coffre supprimer <nom>` : retire un secret. Erreur `Refus` si le nom n'existe pas.
+pub fn supprimer(saisie: Saisie, nom: &str) -> Result<(), Erreur> {
+    let mut coffre = ouvrir(saisie)?;
+    // `remove` rend l'ancienne valeur (`Some`), aussitôt libérée donc effacée ; `None` si le nom est absent.
+    if coffre.entrees.remove(nom).is_none() {
+        return Err(Erreur::Refus("secret introuvable"));
+    }
+    coffre.enregistrer()
+}
+
+/// `coffre changer-mot-de-passe` : même contenu, nouveau mot de passe, NOUVEAU sel, réglages neufs.
+/// Pourquoi un nouveau sel : avec l'ancien, deux versions du fichier partageraient le sel, et un attaquant
+/// qui aurait gardé l'ancienne pourrait comparer ses calculs. Pourquoi les réglages neufs : c'est l'occasion
+/// de passer un vieux coffre aux réglages actuels de `crypto::PARAMETRES`.
+pub fn changer_mot_de_passe(saisie: Saisie) -> Result<(), Erreur> {
+    let coffre = ouvrir(saisie)?;
+    let mdp = nouveau_mot_de_passe(
+        saisie,
+        "Nouveau mot de passe maître : ",
+        "Nouveau mot de passe maître (encore) : ",
+    )?;
+    let octets = chiffrer_avec(&mdp, &crypto::nouveau_sel()?, &coffre.entrees)?;
+    fichier::ecrire(&coffre.chemin, &octets)
+}
+
+/// `coffre importer <dossier>` : migration unique depuis l'ancien dossier de secrets (un fichier par
+/// secret). Tout ou rien : chaque fichier est lu et vérifié, et le coffre n'est écrit qu'une fois, à la
+/// fin. Un seul refus, et rien n'est importé. Les fichiers d'origine ne sont jamais modifiés.
+/// Erreurs : un fichier refusé (voir `lire_un_fichier`), un nom déjà présent dans le coffre, et celles de
+/// l'ouverture et de l'écriture.
+pub fn importer(saisie: Saisie, dossier: &Path) -> Result<(), Erreur> {
+    // Les fichiers d'abord : un dossier refusé l'est avant qu'on tape le mot de passe.
+    let mut nouveaux = Entrees::new();
+    for entree in fs::read_dir(dossier).map_err(echec_import)? {
+        let entree = entree.map_err(echec_import)?;
+        match lire_un_fichier(&entree) {
+            Ok((nom, valeur)) => {
+                nouveaux.insert(nom, valeur);
+            }
+            Err(refus) => {
+                // Le NOM du fichier aide à trouver lequel corriger ; ce n'est pas un secret. `{:?}`
+                // échappe les caractères de contrôle qu'il pourrait contenir.
+                eprintln!("coffre : fichier refusé : {:?}", entree.file_name());
+                return Err(refus);
+            }
+        }
+    }
+    let mut coffre = ouvrir(saisie)?;
+    for nom in nouveaux.keys() {
+        if coffre.entrees.contains_key(nom) {
+            eprintln!("coffre : déjà dans le coffre : {nom}");
+            return Err(Erreur::Refus(
+                "un secret du dossier existe déjà dans le coffre : rien n'est importé",
+            ));
+        }
+    }
+    // `append` déplace toutes les entrées de `nouveaux` dans le coffre (sans copier les valeurs).
+    coffre.entrees.append(&mut nouveaux);
+    coffre.enregistrer()
+}
+
+/// Lit un fichier du dossier d'import. Sortie : (nom du secret = nom du fichier, valeur = son contenu,
+/// OCTET POUR OCTET, retour à la ligne final compris : les apps lisent ces fichiers tels quels).
+/// Erreurs : `Refus` (pas un fichier ordinaire, vide ou plus de 64 KiB), `NomInvalide`, `Systeme`.
+fn lire_un_fichier(entree: &fs::DirEntry) -> Result<(String, Secret), Erreur> {
+    // `DirEntry::file_type` ne suit pas les liens : un lien symbolique est vu comme un lien, donc refusé.
+    if !entree.file_type().map_err(echec_import)?.is_file() {
+        return Err(Erreur::Refus(
+            "importer n'accepte que des fichiers ordinaires (ni lien, ni dossier)",
+        ));
+    }
+    // `into_string` échoue si le nom n'est pas de l'UTF-8 : un tel nom est forcément invalide.
+    let nom = entree
+        .file_name()
+        .into_string()
+        .map_err(|_| Erreur::NomInvalide)?;
+    nom::valider(&nom)?;
+    // `O_NOFOLLOW` : si le fichier a été remplacé par un lien depuis la vérification, `open` échoue.
+    let mut fichier = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(entree.path())
+        .map_err(echec_import)?;
+    let taille = fichier.metadata().map_err(echec_import)?.len();
+    if taille == 0 || taille > VALEUR_MAX as u64 {
+        return Err(Erreur::Refus("fichier vide ou de plus de 64 KiB"));
+    }
+    // `read_exact` remplit le tampon directement, à sa taille exacte : pas de tampon intermédiaire (comme
+    // celui de `read_to_end`) qui garderait une copie de la valeur.
+    let mut valeur = Zeroizing::new(vec![0u8; taille as usize]);
+    fichier.read_exact(&mut valeur).map_err(echec_import)?;
+    Ok((nom, Secret::copier(&valeur)))
+}
+
+/// Traduit une erreur de lecture du terminal ou de l'entrée standard (sans détail : seulement le genre).
+fn echec_saisie(e: io::Error) -> Erreur {
+    Erreur::Systeme {
+        action: "lire la saisie",
+        genre: e.kind(),
+    }
+}
+
+/// Traduit une erreur de lecture du dossier à importer.
+fn echec_import(e: io::Error) -> Erreur {
+    Erreur::Systeme {
+        action: "lire le dossier à importer",
+        genre: e.kind(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hexadecimal_minuscule_deux_caracteres_par_octet() {
+        assert_eq!(
+            en_hexadecimal(&[0x00, 0x9f, 0xff, 0x0a]).as_slice(),
+            b"009fff0a"
+        );
+        assert!(en_hexadecimal(&[]).is_empty());
+    }
+
+    // Sans `COFFRE_PARAMETRES_ESSAI`, un coffre neuf prend les réglages forts de `crypto::PARAMETRES`.
+    // Les tests ne posent jamais cette variable dans leur propre processus, seulement dans les binaires
+    // qu'ils lancent (`tests/commandes.rs`) : la précondition le vérifie.
+    #[test]
+    fn sans_la_variable_d_essai_les_reglages_sont_ceux_de_crypto() {
+        assert!(std::env::var_os("COFFRE_PARAMETRES_ESSAI").is_none());
+        assert_eq!(parametres_neufs(), crypto::PARAMETRES);
+    }
+}

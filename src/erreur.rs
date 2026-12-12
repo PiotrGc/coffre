@@ -1,5 +1,5 @@
 //! Les erreurs du coffre, en un seul type.
-//! Utilisé par : tous les modules (`nom`, `contenu`, `entete`), et plus tard `main.rs` pour le message.
+//! Utilisé par : tous les modules, et `main.rs` qui affiche le message (`Display`) sur stderr.
 //! Aucune erreur ne contient jamais un secret, ni même un nom lu dans un fichier abîmé : seulement une raison
 //! écrite dans le code.
 
@@ -22,6 +22,9 @@ pub enum Erreur {
     Fichier(&'static str),
     /// Le dossier en mémoire (tmpfs) où `deverrouiller` dépose les secrets est refusé.
     Tmpfs(&'static str),
+    /// Une commande refusée pour une raison simple : saisies différentes, secret déjà présent ou
+    /// introuvable, fichier à importer refusé… Le texte est affiché tel quel.
+    Refus(&'static str),
     /// Une opération du système a échoué. `action` dit ce qu'on faisait, `genre` ce que le système a répondu.
     Systeme {
         action: &'static str,
@@ -45,6 +48,7 @@ impl fmt::Display for Erreur {
             Erreur::Tmpfs(raison) => {
                 write!(f, "dossier des secrets déverrouillés refusé : {raison}")
             }
+            Erreur::Refus(raison) => write!(f, "{raison}"),
             Erreur::Systeme { action, genre } => write!(f, "{action} : {genre}"),
         }
     }

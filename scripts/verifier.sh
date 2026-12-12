@@ -11,5 +11,14 @@ scripts/conteneur.sh sh -c '
     cargo fmt --check
     cargo clippy --all-targets --quiet -- -D warnings
     cargo test --quiet
+    # Les crochets de test (`#[cfg(debug_assertions)]`) ne doivent pas exister dans le binaire installé :
+    # on cherche le nom de leurs variables dans le binaire --release. Témoin : COFFRE_FICHIER, lui, y est
+    # (preuve que la recherche fonctionne).
+    cargo build --release --quiet
+    grep -q COFFRE_FICHIER target/release/coffre
+    if grep -q -e COFFRE_PARAMETRES_ESSAI -e COFFRE_ESSAI_ARRET target/release/coffre; then
+        echo "un crochet de test est dans le binaire --release" >&2
+        exit 1
+    fi
 '
 echo "verifier.sh : tout est vert"

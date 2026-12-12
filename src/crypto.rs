@@ -1,7 +1,7 @@
 //! Le chiffrement du coffre (V0.1) : Argon2id transforme le mot de passe maître en clé, puis
 //! XChaCha20-Poly1305 chiffre la liste des secrets avec cette clé.
-//! Utilisé par : plus tard les commandes (V0.2) : `ouvrir` pour lire un coffre, `chiffrer` pour l'écrire,
-//! `nouveau_sel` puis `deriver` pour en créer un.
+//! Utilisé par : les commandes (`commandes.rs`) : `ouvrir` pour lire un coffre, `chiffrer` pour l'écrire,
+//! `nouveau_sel` puis `deriver` pour en créer un, `octets_au_hasard` pour `generer`.
 //! Ne lit ni n'écrit aucun fichier (c'est `fichier.rs`), ne demande pas le mot de passe (c'est `main.rs`) :
 //! il transforme des octets en octets.
 //!
@@ -92,6 +92,17 @@ pub fn nouveau_sel() -> Result<[u8; TAILLE_SEL], Erreur> {
     // `try_generate` (trait `Generate`) remplit le tableau depuis le hasard du système et rend une erreur,
     // au lieu de paniquer comme `generate`, si ce hasard est indisponible.
     <[u8; TAILLE_SEL]>::try_generate().map_err(|_| HASARD_INDISPONIBLE)
+}
+
+/// Tire `N` octets du hasard du système (comme `nouveau_sel`), dans un tableau effacé à la libération.
+/// Utilisé par : la commande `generer` (la valeur d'un nouveau secret).
+/// Erreur : `Systeme` si le système ne fournit pas de hasard.
+/// `const N: usize` : la taille fait partie du type (`[u8; 32]`), choisie par l'appelant à la compilation.
+pub fn octets_au_hasard<const N: usize>() -> Result<Zeroizing<[u8; N]>, Erreur> {
+    // Le tableau passe directement dans un `Zeroizing` : des zéros seront écrits dessus à sa libération.
+    <[u8; N]>::try_generate()
+        .map(Zeroizing::new)
+        .map_err(|_| HASARD_INDISPONIBLE)
 }
 
 /// Dérive la clé de chiffrement depuis le mot de passe maître, avec Argon2id.
@@ -432,6 +443,14 @@ mod tests {
     fn cle_s_efface_a_la_liberation() {
         fn exige<T: ZeroizeOnDrop>() {}
         exige::<Cle>();
+    }
+
+    #[test]
+    fn octets_au_hasard_different_a_chaque_tirage() {
+        let a = octets_au_hasard::<32>().unwrap();
+        let b = octets_au_hasard::<32>().unwrap();
+        assert_ne!(*a, *b);
+        assert_ne!(*a, [0; 32]);
     }
 
     #[test]
