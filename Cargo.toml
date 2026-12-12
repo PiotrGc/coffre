@@ -12,3 +12,12 @@ publish = false
 # Effacement des secrets en mémoire, d'une façon que le compilateur ne peut pas retirer.
 # Vérifiée sur crates.io le 11/12/2026 : 1.9.2 publiée le 17/11/2026, dépôt RustCrypto/utils.
 zeroize = "1.9.2"
+# Dérivation de la clé depuis le mot de passe maître (Argon2id, RFC 9106). 0.6.0 publiée le 27/08/2026.
+argon2 = "0.6.0"
+# Chiffrement authentifié XChaCha20-Poly1305. 0.11.0 publiée le 28/06/2026 ; audit NCC Group (2020).
+chacha20poly1305 = "0.11.0"
+# Appels système sans équivalent dans std : `prctl` (mémoire fermée) et `statfs` (est-ce un tmpfs ?).
+# 0.2.191 publiée le 16/10/2026, dépôt rust-lang/libc.
+libc = "0.2.191"
+# Saisie du mot de passe maître sans écho dans le terminal. 7.5.5 publiée le 10/11/2026.
+rpassword = "7.5.5"

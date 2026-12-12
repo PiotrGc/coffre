@@ -3,7 +3,10 @@
 //! Pourquoi une bibliothèque séparée : les tests peuvent appeler chaque fonction directement.
 
 pub mod contenu;
+pub mod crypto;
 pub mod entete;
 pub mod erreur;
+pub mod fichier;
 pub mod nom;
 pub mod secret;
+pub mod tmpfs;

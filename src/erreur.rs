@@ -15,6 +15,18 @@ pub enum Erreur {
     ContenuAbime(&'static str),
     /// L'en-tête du fichier ne respecte pas le format.
     EnteteAbime(&'static str),
+    /// Le déchiffrement a échoué : mauvais mot de passe, ou fichier modifié. On ne dit pas lequel des deux
+    /// (le chiffrement authentifié ne permet pas de les distinguer, et c'est voulu).
+    Dechiffrement,
+    /// Le fichier du coffre est refusé (variable `COFFRE_FICHIER` absente, droits trop ouverts, déjà existant…).
+    Fichier(&'static str),
+    /// Le dossier en mémoire (tmpfs) où `deverrouiller` dépose les secrets est refusé.
+    Tmpfs(&'static str),
+    /// Une opération du système a échoué. `action` dit ce qu'on faisait, `genre` ce que le système a répondu.
+    Systeme {
+        action: &'static str,
+        genre: std::io::ErrorKind,
+    },
 }
 
 // `Display` : le texte montré à Piotr. `Debug` (dérivé plus haut) sert aux tests et au développement.
@@ -26,6 +38,14 @@ impl fmt::Display for Erreur {
             }
             Erreur::ContenuAbime(raison) => write!(f, "contenu du coffre abîmé : {raison}"),
             Erreur::EnteteAbime(raison) => write!(f, "en-tête du coffre abîmé : {raison}"),
+            Erreur::Dechiffrement => {
+                write!(f, "mot de passe incorrect, ou fichier du coffre abîmé")
+            }
+            Erreur::Fichier(raison) => write!(f, "fichier du coffre refusé : {raison}"),
+            Erreur::Tmpfs(raison) => {
+                write!(f, "dossier des secrets déverrouillés refusé : {raison}")
+            }
+            Erreur::Systeme { action, genre } => write!(f, "{action} : {genre}"),
         }
     }
 }

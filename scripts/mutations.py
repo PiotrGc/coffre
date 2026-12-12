@@ -15,6 +15,7 @@ Code de sortie : 0 si tout est détecté et le témoin bien signalé, 1 sinon.
 
 import pathlib
 import subprocess
+import runpy
 import sys
 
 RACINE = pathlib.Path(__file__).resolve().parent.parent
@@ -91,7 +92,15 @@ def essayer(fichier, avant, apres):
             sys.exit(f"ERREUR : {fichier} n'a pas été remis à l'identique, arrêt")
 
 
+def charger_les_autres_listes():
+    """Ajoute les mutations des fichiers `scripts/mutations_<module>.py` (une liste `MUTATIONS` chacun).
+    Un fichier par module : deux personnes ou agents peuvent en écrire en même temps sans se gêner."""
+    for chemin in sorted((RACINE / "scripts").glob("mutations_*.py")):
+        MUTATIONS.extend(runpy.run_path(str(chemin))["MUTATIONS"])
+
+
 def main():
+    charger_les_autres_listes()
     if not cargo("test"):
         sys.exit("Les tests échouent AVANT toute mutation : corrige d'abord.")
     detectees = 0
