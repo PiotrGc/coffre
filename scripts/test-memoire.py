@@ -77,7 +77,8 @@ def construire(normal=True):
     ):
         if arguments is None:
             continue
-        r = subprocess.run(["cargo", "build", "--quiet", *arguments], cwd=RACINE, capture_output=True)
+        # `--locked` : Cargo.lock n'est jamais modifié en silence.
+        r = subprocess.run(["cargo", "build", "--locked", "--quiet", *arguments], cwd=RACINE, capture_output=True)
         if r.returncode != 0:
             sys.stderr.write(r.stderr.decode(errors="replace"))
             sys.exit(f"ÉCHEC cargo build {' '.join(arguments)}")

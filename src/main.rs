@@ -6,6 +6,7 @@
 //! affichée) ; 2 toute autre erreur (le message de l'`Erreur`, préfixé de `coffre : `, sur stderr).
 
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -60,7 +61,9 @@ fn main() -> ExitCode {
     // `match` sur une tranche : chaque motif décrit la forme exacte de la ligne de commande acceptée.
     let resultat = match mots.as_slice() {
         [Some("aide" | "--aide" | "-h" | "--help")] => {
-            print!("{AIDE}");
+            // `write!` plutôt que `print!` : `print!` panique si la sortie est fermée (`coffre aide | head
+            // -0`). L'erreur est ignorée : l'aide n'avait alors personne à qui s'afficher.
+            let _ = write!(io::stdout(), "{AIDE}");
             return ExitCode::SUCCESS;
         }
         [Some("init")] => commandes::init(saisie),

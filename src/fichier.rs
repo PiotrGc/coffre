@@ -8,7 +8,8 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 // Deux « traits » propres à Unix (absents sous Windows) : `OpenOptionsExt` ajoute `.mode()` pour choisir
-// les droits d'un fichier à sa création, `PermissionsExt` ajoute `.mode()` pour lire ces droits.
+// les droits d'un fichier à sa création et `.custom_flags()` pour les drapeaux d'`open(2)` sans équivalent
+// dans la bibliothèque standard (`O_NOFOLLOW`) ; `PermissionsExt` ajoute `.mode()` pour lire ces droits.
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -52,18 +53,29 @@ pub fn chemin_depuis_env() -> Result<PathBuf, Erreur> {
 
 /// Lit tout le coffre (des octets chiffrés, que ce module ne regarde pas).
 ///
-/// Avant de lire, vérifie sur les informations du fichier : pas un lien symbolique, un fichier ordinaire,
-/// droits exactement `600`, au plus `TAILLE_MAX` octets.
+/// Ouvre le fichier SANS suivre un lien symbolique, puis vérifie sur le fichier ouvert : un fichier
+/// ordinaire, droits exactement `600`, au plus `TAILLE_MAX` octets.
+/// Pourquoi contrôler le fichier OUVERT (son descripteur) et pas le chemin : entre un contrôle du chemin et
+/// son ouverture, quelqu'un pourrait remplacer le fichier ; le descripteur, lui, désigne pour toujours le
+/// fichier qu'on lit.
 /// Erreurs : `Fichier` pour chacun de ces refus ; `Systeme` (« lecture du coffre ») si le système échoue,
 /// par exemple `NotFound` pour un fichier absent.
 pub fn lire(chemin: &Path) -> Result<Vec<u8>, Erreur> {
-    // `symlink_metadata` décrit le chemin LUI-MÊME : si c'est un lien symbolique, on voit le lien, pas le
-    // fichier vers lequel il pointe (`metadata` suivrait le lien). Un lien posé à la place du coffre
-    // pourrait faire lire un autre fichier : il est refusé, jamais suivi.
-    let infos = fs::symlink_metadata(chemin).map_err(echec_lecture)?;
-    if infos.file_type().is_symlink() {
-        return Err(Erreur::Fichier("lien symbolique refusé"));
-    }
+    // `O_NOFOLLOW` : si le chemin est un lien symbolique, `open` échoue (`ELOOP`) au lieu de le suivre. Un
+    // lien posé à la place du coffre pourrait faire lire un autre fichier : il est refusé, jamais suivi.
+    // `O_NONBLOCK` : un tube nommé (FIFO) posé à la place n'est pas attendu ; il est refusé plus bas.
+    let fichier = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(chemin)
+    {
+        // `raw_os_error` : le code d'erreur brut du système (`errno`).
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(Erreur::Fichier("lien symbolique refusé"));
+        }
+        r => r.map_err(echec_lecture)?,
+    };
+    let infos = fichier.metadata().map_err(echec_lecture)?;
     if !infos.is_file() {
         return Err(Erreur::Fichier("ce n'est pas un fichier ordinaire"));
     }
@@ -78,8 +90,7 @@ pub fn lire(chemin: &Path) -> Result<Vec<u8>, Erreur> {
     }
     let mut octets = Vec::with_capacity(infos.len() as usize);
     // `take` arrête la lecture à la borne, même si le fichier a grossi depuis la vérification ci-dessus.
-    File::open(chemin)
-        .map_err(echec_lecture)?
+    fichier
         .take(TAILLE_MAX)
         .read_to_end(&mut octets)
         .map_err(echec_lecture)?;

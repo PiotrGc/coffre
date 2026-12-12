@@ -62,8 +62,9 @@ TEMOIN_NEUTRE = ("src/nom.rs", "// `matches!` teste un motif", "// `matches!` te
 
 
 def cargo(*arguments):
-    """Lance cargo dans la racine du dépôt ; rend True si la commande réussit. Sortie masquée."""
-    r = subprocess.run(["cargo", *arguments, "--quiet"], cwd=RACINE, capture_output=True)
+    """Lance cargo dans la racine du dépôt ; rend True si la commande réussit. Sortie masquée.
+    `--locked` : Cargo.lock n'est jamais modifié en silence."""
+    r = subprocess.run(["cargo", *arguments, "--locked", "--quiet"], cwd=RACINE, capture_output=True)
     return r.returncode == 0
 
 

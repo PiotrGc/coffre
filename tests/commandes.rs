@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use coffre::contenu::Entrees;
+use coffre::contenu::{Entrees, VALEUR_MAX};
 use coffre::crypto;
 use coffre::entete::{Entete, M_MIN, P_MIN, Parametres, T_MIN};
 use coffre::erreur::Erreur;
@@ -221,7 +221,13 @@ fn noms(dossier: &Path) -> Vec<String> {
 #[test]
 fn init_cree_un_coffre_600_vide_et_refuse_d_ecraser() {
     let bac = Bac::nouveau("init");
-    bac.init();
+    let sortie = bac.reussir(&["init"], &format!("{MDP}\n{MDP}\n"));
+    // Les réglages d'essai ne protègent rien : leur emploi se voit.
+    assert!(
+        erreur(&sortie).contains("COFFRE_PARAMETRES_ESSAI"),
+        "{}",
+        erreur(&sortie)
+    );
     assert_eq!(droits(&bac.coffre()), 0o600);
     assert!(bac.ouvrir(MDP).unwrap().is_empty());
     let avant = fs::read(bac.coffre()).unwrap();
@@ -303,6 +309,24 @@ fn ajouter_refuse_un_nom_invalide_ou_une_valeur_vide() {
         assert_eq!(code(&sortie), Some(2), "{nom} : {}", erreur(&sortie));
     }
     assert!(bac.valeurs().is_empty());
+}
+
+// La plus grande valeur permise (64 KiB) passe ; un octet de plus est refusé TOUT DE SUITE, avec un
+// message clair (pas « contenu du coffre abîmé », qui ferait croire à un coffre cassé).
+#[test]
+fn ajouter_refuse_clairement_une_valeur_de_plus_de_64_kib() {
+    let bac = Bac::nouveau("ajouter_borne");
+    bac.init();
+    let pile = "v".repeat(VALEUR_MAX);
+    bac.reussir(&["ajouter", "pile"], &format!("{MDP}\n{pile}\n"));
+    let trop = bac.lancer(&["ajouter", "trop"], &format!("{MDP}\n{pile}v\n"));
+    assert_eq!(code(&trop), Some(2));
+    let message = erreur(&trop);
+    assert!(
+        message.contains("64 KiB") && !message.contains("abîmé"),
+        "{message}"
+    );
+    assert_eq!(bac.valeurs(), [couple("pile", pile.as_bytes())]);
 }
 
 #[test]
@@ -427,9 +451,14 @@ fn importer_reprend_chaque_fichier_octet_pour_octet() {
             couple("gamma", IMPORT_3),
         ]
     );
-    // Les fichiers d'origine ne sont pas touchés.
+    // Les fichiers d'origine ne sont pas touchés, et un rappel dit de les supprimer après vérification.
     assert_eq!(noms(&d), ["alpha", "beta_2", "gamma"]);
     assert_eq!(fs::read(d.join("alpha")).unwrap(), IMPORT_1);
+    assert!(
+        erreur(&sortie).contains("toujours en clair"),
+        "{}",
+        erreur(&sortie)
+    );
 }
 
 #[test]
@@ -503,6 +532,43 @@ fn un_arret_avant_le_remplacement_laisse_l_ancien_coffre_intact() {
     assert_eq!(valeurs(&nouveau).len(), 2);
 }
 
+// Deux commandes en même temps : la première lit le coffre puis attend son mot de passe (Piotr tape,
+// Argon2 tourne) ; la seconde change le coffre pendant ce temps. La première ne doit pas écraser ce
+// changement en silence.
+#[test]
+fn une_commande_concurrente_n_est_pas_ecrasee() {
+    let bac = Bac::nouveau("concurrente");
+    bac.init();
+    let mut lente = bac
+        .commande(&["ajouter", "alpha"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // La question arrive : le coffre est déjà lu (`ouvrir` lit le fichier AVANT de demander).
+    let mut stderr = BufReader::new(lente.stderr.take().unwrap());
+    let mut question = String::new();
+    stderr.read_line(&mut question).unwrap();
+    assert!(question.contains("Mot de passe"), "{question}");
+
+    bac.reussir(&["ajouter", "beta"], &format!("{MDP}\n{VALEUR_B}\n"));
+
+    lente
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{MDP}\n{VALEUR_A}\n").as_bytes())
+        .unwrap();
+    let mut reste = String::new();
+    stderr.read_to_string(&mut reste).unwrap();
+    let statut = lente.wait().unwrap();
+    assert!(!reste.contains(MDP) && !reste.contains(VALEUR_A), "{reste}");
+    assert_eq!(statut.code(), Some(2), "{reste}");
+    assert!(reste.contains("le coffre a changé"), "{reste}");
+    assert_eq!(bac.valeurs(), [couple("beta", VALEUR_B.as_bytes())]);
+}
+
 // --- 7. environnement, droits, usage ---
 
 #[test]
@@ -548,6 +614,19 @@ fn une_erreur_d_usage_rend_1_et_affiche_l_aide() {
     let aide = bac.lancer(&["aide"], "");
     assert_eq!(code(&aide), Some(0));
     assert!(texte(&aide.stdout).contains("usage"));
+}
+
+// `coffre aide | head -0` : la sortie est un tube déjà fermé. Pas de panique (code 101), seulement le
+// code 0 : l'aide n'avait personne à qui s'afficher.
+#[test]
+fn l_aide_sur_une_sortie_fermee_ne_panique_pas() {
+    let bac = Bac::nouveau("aide_fermee");
+    let (lecture, ecriture) = io::pipe().unwrap();
+    drop(lecture); // plus personne ne lit : écrire dans le tube échoue (EPIPE)
+    let mut c = bac.commande(&["aide"]);
+    let sortie = c.stdout(ecriture).stderr(Stdio::piped()).output().unwrap();
+    assert_eq!(code(&sortie), Some(0), "{}", erreur(&sortie));
+    assert!(!erreur(&sortie).contains("panicked"), "{}", erreur(&sortie));
 }
 
 // --- 8. mauvais mot de passe ---

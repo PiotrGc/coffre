@@ -209,6 +209,9 @@ pub fn parametres_neufs() -> Parametres {
     // lieu de 2 s) : des dizaines de tests peuvent tourner en parallèle.
     #[cfg(debug_assertions)]
     if std::env::var_os("COFFRE_PARAMETRES_ESSAI").is_some() {
+        eprintln!(
+            "coffre : ATTENTION : COFFRE_PARAMETRES_ESSAI est posée : Argon2 au minimum (64 MiB), pour les tests seulement"
+        );
         return PARAMETRES_ESSAI;
     }
     crypto::PARAMETRES
@@ -224,8 +227,11 @@ fn chiffrer_avec(mdp: &[u8], sel: &[u8; TAILLE_SEL], entrees: &Entrees) -> Resul
 
 /// Un coffre ouvert : son chemin, sa liste, sa clé et son en-tête. Garder la clé et l'en-tête permet de
 /// le réécrire avec la même clé et le même sel, sans relancer Argon2 (décision D7).
+/// `lu` : les octets (chiffrés) du fichier tel qu'il était à l'ouverture, pour voir à l'écriture si une
+/// autre commande l'a changé entre-temps (`remplacer`).
 struct Ouvert {
     chemin: PathBuf,
+    lu: Vec<u8>,
     entrees: Entrees,
     cle: Cle,
     entete: Entete,
@@ -241,6 +247,7 @@ fn ouvrir(saisie: Saisie) -> Result<Ouvert, Erreur> {
     let (entrees, cle, entete) = crypto::ouvrir(&mdp, &octets)?;
     Ok(Ouvert {
         chemin,
+        lu: octets,
         entrees,
         cle,
         entete,
@@ -257,7 +264,24 @@ impl Ouvert {
             &self.entete.sel,
             &self.entrees,
         )?;
-        fichier::ecrire(&self.chemin, &octets)
+        self.remplacer(&octets)
+    }
+
+    /// Remplace le fichier du coffre par `octets`, sauf s'il a changé depuis l'ouverture.
+    ///
+    /// Pourquoi : entre l'ouverture et l'écriture, Piotr tape, Argon2 tourne (~2 s). Une autre commande
+    /// lancée pendant ce temps (un `ajouter` dans un second terminal) aurait été écrasée sans un mot.
+    /// Limite : entre cette relecture et le remplacement, il reste une fenêtre de quelques microsecondes
+    /// (au lieu de plusieurs secondes) ; seul un verrou sur le fichier la fermerait.
+    /// Erreurs : `Refus` si le fichier a changé (rien n'est écrit), et celles de `fichier::lire` et
+    /// `fichier::ecrire`.
+    fn remplacer(&self, octets: &[u8]) -> Result<(), Erreur> {
+        if fichier::lire(&self.chemin)? != self.lu {
+            return Err(Erreur::Refus(
+                "le coffre a changé pendant la commande : recommence",
+            ));
+        }
+        fichier::ecrire(&self.chemin, octets)
     }
 
     /// Refuse un nom déjà présent, sauf si l'utilisateur a demandé `--remplacer`.
@@ -374,7 +398,7 @@ pub fn changer_mot_de_passe(saisie: Saisie) -> Result<(), Erreur> {
         "Nouveau mot de passe maître (encore) : ",
     )?;
     let octets = chiffrer_avec(&mdp, &crypto::nouveau_sel()?, &coffre.entrees)?;
-    fichier::ecrire(&coffre.chemin, &octets)
+    coffre.remplacer(&octets)
 }
 
 /// `coffre importer <dossier>` : migration unique depuis l'ancien dossier de secrets (un fichier par
@@ -410,7 +434,13 @@ pub fn importer(saisie: Saisie, dossier: &Path) -> Result<(), Erreur> {
     }
     // `append` déplace toutes les entrées de `nouveaux` dans le coffre (sans copier les valeurs).
     coffre.entrees.append(&mut nouveaux);
-    coffre.enregistrer()
+    coffre.enregistrer()?;
+    eprintln!(
+        "coffre : import réussi. Les fichiers d'origine sont toujours en clair sur le disque : supprime-les \
+         après vérification (coffre lister, coffre deverrouiller), puis change ces mots de passe (README, \
+         « Ce que le coffre ne protège pas »)."
+    );
+    Ok(())
 }
 
 /// `coffre deverrouiller` : ouvre le coffre et dépose chaque secret dans `$XDG_RUNTIME_DIR/coffre/`, un
@@ -420,6 +450,14 @@ pub fn importer(saisie: Saisie, dossier: &Path) -> Result<(), Erreur> {
 pub fn deverrouiller(saisie: Saisie) -> Result<(), Erreur> {
     // Le dossier d'abord : une variable absente est refusée avant qu'on tape le mot de passe.
     let dossier = tmpfs::dossier_depuis_env()?;
+    // Un avertissement, pas un refus : le PC de Piotr n'a que zram, mais un swap sur disque peut s'ajouter.
+    // `/proc/swaps` illisible (rare) : on ne sait pas, on ne dit rien.
+    if fs::read_to_string("/proc/swaps").is_ok_and(|texte| swap_sur_disque(&texte)) {
+        eprintln!(
+            "coffre : AVERTISSEMENT : un swap sur disque est actif (/proc/swaps) : les pages du tmpfs et de \
+             ce processus, donc des secrets en clair, peuvent y être écrites. Préfère zram, ou un swap chiffré."
+        );
+    }
     // Bloc : à sa fin, le coffre ouvert (liste en clair, clé) est libéré, donc effacé. Le mot de passe et
     // le texte déchiffré l'ont déjà été, à la fin de `ouvrir` et de `crypto::dechiffrer`.
     {
@@ -446,6 +484,21 @@ pub fn deverrouiller(saisie: Saisie) -> Result<(), Erreur> {
     #[cfg(feature = "point-de-controle")]
     point_de_controle();
     Ok(())
+}
+
+/// Vrai si `/proc/swaps` (son texte, passé en entrée) montre un swap actif autre que zram.
+///
+/// Le swap, c'est la mémoire que le noyau écrit sur un disque quand la RAM manque : un secret du tmpfs ou
+/// de la mémoire de `coffre` pourrait y finir, en clair, et y rester après l'arrêt du PC. zram
+/// (`/dev/zram0`…) est un swap compressé EN MÉMOIRE : il ne touche jamais le disque.
+/// Format (`man 5 proc_swaps`) : une ligne d'en-tête (`Filename Type Size…`), puis un swap par ligne, son
+/// chemin en premier champ. Pure : les tests lui passent le texte qu'ils veulent.
+fn swap_sur_disque(swaps: &str) -> bool {
+    swaps
+        .lines()
+        .skip(1) // l'en-tête
+        .filter_map(|ligne| ligne.split_whitespace().next())
+        .any(|chemin| !chemin.starts_with("/dev/zram"))
 }
 
 /// Arrête le processus (SIGSTOP) jusqu'à ce qu'un autre le réveille (SIGCONT) ou le tue (SIGKILL).
@@ -484,12 +537,22 @@ fn lire_un_fichier(entree: &fs::DirEntry) -> Result<(String, Secret), Erreur> {
         .map_err(|_| Erreur::NomInvalide)?;
     nom::valider(&nom)?;
     // `O_NOFOLLOW` : si le fichier a été remplacé par un lien depuis la vérification, `open` échoue.
+    // `O_NONBLOCK` : s'il a été remplacé par un tube nommé (FIFO), `open` ne reste pas bloqué à attendre
+    // un écrivain. Sans effet sur un fichier ordinaire.
     let mut fichier = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(entree.path())
         .map_err(echec_import)?;
-    let taille = fichier.metadata().map_err(echec_import)?.len();
+    // Les informations du fichier OUVERT (le descripteur), pas du nom : rien n'a pu être substitué entre
+    // ce contrôle et la lecture.
+    let infos = fichier.metadata().map_err(echec_import)?;
+    if !infos.is_file() {
+        return Err(Erreur::Refus(
+            "importer n'accepte que des fichiers ordinaires (ni lien, ni dossier)",
+        ));
+    }
+    let taille = infos.len();
     if taille == 0 || taille > VALEUR_MAX as u64 {
         return Err(Erreur::Refus("fichier vide ou de plus de 64 KiB"));
     }
@@ -527,6 +590,32 @@ mod tests {
             b"009fff0a"
         );
         assert!(en_hexadecimal(&[]).is_empty());
+    }
+
+    // Des textes de `/proc/swaps` (`man 5 proc_swaps`) : une ligne d'en-tête, puis un swap actif par ligne.
+    const EN_TETE: &str = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+
+    #[test]
+    fn swap_sur_disque_ignore_zram_et_l_absence_de_swap() {
+        assert!(!swap_sur_disque(""));
+        assert!(!swap_sur_disque(EN_TETE));
+        let zram = format!("{EN_TETE}/dev/zram0  partition\t4194300\t0\t100\n");
+        assert!(!swap_sur_disque(&zram));
+    }
+
+    #[test]
+    fn swap_sur_disque_voit_une_partition_ou_un_fichier() {
+        for ligne in [
+            "/dev/nvme0n1p3  partition\t8388604\t0\t-2\n",
+            "/swapfile  file\t2097148\t0\t-3\n",
+            // `zram` ailleurs que dans `/dev/` n'est pas un swap en mémoire.
+            "/srv/zram0  file\t2097148\t0\t-3\n",
+        ] {
+            assert!(swap_sur_disque(&format!("{EN_TETE}{ligne}")), "{ligne}");
+            // Avec zram en plus : le disque compte quand même.
+            let deux = format!("{EN_TETE}/dev/zram0  partition\t4194300\t0\t100\n{ligne}");
+            assert!(swap_sur_disque(&deux), "{ligne}");
+        }
     }
 
     // Sans `COFFRE_PARAMETRES_ESSAI`, un coffre neuf prend les réglages forts de `crypto::PARAMETRES`.
