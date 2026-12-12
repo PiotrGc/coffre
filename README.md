@@ -25,8 +25,17 @@ coffre aide
 ```
 `deverrouiller` : dossier en `700`, un fichier en `644` par secret (Docker Compose les monte dans les
 conteneurs, lus en `nobody`), contenu exact sans retour à la ligne ajouté ; refuse tout dossier qui n'est
-pas sur un tmpfs (jamais un secret en clair sur le disque) ; un secret retiré du coffre disparaît au
-`deverrouiller` suivant.
+pas sur un tmpfs, le dossier lui-même compris (jamais un secret en clair sur le disque) ; un secret retiré
+du coffre disparaît au `deverrouiller` suivant ; l'ancienne valeur d'un secret remplacé est écrasée de
+zéros ; si l'écriture échoue en route, tout le dossier est effacé (jamais à moitié rempli). Avertit (sans
+refuser) si un swap autre que zram est actif.
+`verrouiller` ne s'arrête jamais au premier problème : chaque entrée est retirée selon son genre (y
+compris les dossiers vides que Docker crée à la place d'un secret absent), et la première erreur est
+annoncée à la fin.
+Deux commandes en même temps : celle qui écrit en second refuse (« le coffre a changé pendant la
+commande : recommence ») au lieu d'écraser la première.
+`importer` rappelle à la fin que les fichiers d'origine sont toujours en clair : à supprimer après
+vérification, et leurs mots de passe à changer (voir plus bas).
 Noms : `[a-z0-9_]`, 1 à 64 caractères. Codes de sortie : 0 succès, 1 erreur d'usage (l'aide s'affiche),
 2 toute autre erreur (`coffre : <raison>` sur stderr, jamais une valeur ni un mot de passe).
 Au démarrage, `coffre` se rend « non vidable » (`prctl(PR_SET_DUMPABLE, 0)`) : pas de fichier core, et sa
@@ -36,14 +45,42 @@ mémoire est fermée aux autres programmes du compte.
 |---|---|
 | `COFFRE_FICHIER` | chemin absolu du coffre (obligatoire) |
 | `XDG_RUNTIME_DIR` | posée par systemd à la connexion (`/run/user/1000`) : `deverrouiller` et `verrouiller` utilisent `$XDG_RUNTIME_DIR/coffre` |
-| `COFFRE_PARAMETRES_ESSAI` | TESTS, build de développement seulement : Argon2 au minimum (64 MiB) pour `init` et `changer-mot-de-passe`. Absente du binaire `--release` (vérifié par `scripts/verifier.sh`) |
+| `COFFRE_PARAMETRES_ESSAI` | TESTS, build de développement seulement : Argon2 au minimum (64 MiB) pour `init` et `changer-mot-de-passe`, avec un avertissement sur stderr. Absente du binaire `--release` (vérifié par `scripts/verifier.sh`) |
 | `COFFRE_ESSAI_ARRET_AVANT_REMPLACEMENT` | TESTS, build de développement seulement : le processus s'arrête net avant de remplacer le coffre (preuve de l'atomicité) |
+| `COFFRE_ESSAI_ECHEC_DEPOT` | TESTS, build de développement seulement : `deverrouiller` échoue en écrivant le secret de ce nom (preuve que le dossier est alors effacé) |
 
 Option `--mot-de-passe-stdin` (tests) : chaque saisie est lue sur l'entrée standard, une ligne par
 question, dans l'ordre des questions.
 
-Installer (binaire optimisé, sans les crochets de test) : `scripts/conteneur.sh cargo build --release`,
-puis copier `target/release/coffre` dans le `PATH`.
+## Installer : TOUJOURS `--release`
+```sh
+scripts/conteneur.sh cargo build --locked --release   # puis copier target/release/coffre dans le PATH
+```
+Les crochets de test (`COFFRE_PARAMETRES_ESSAI`, `COFFRE_ESSAI_*`) n'existent que dans le build de
+développement (`cargo build` sans `--release`, `target/debug/`) : un binaire de développement installé
+accepterait un coffre neuf avec Argon2 au minimum, et pourrait être arrêté en pleine écriture. Ne jamais
+installer `target/debug/coffre`, ni un binaire construit avec la feature `point-de-controle` (le build
+`--release` avec elle est refusé à la compilation).
+
+## Ce que le coffre ne protège pas
+- **Un logiciel malveillant sous ton compte, ou root.** Il peut lire ce que tu tapes, lire
+  `$XDG_RUNTIME_DIR/coffre/` après `deverrouiller`, ou remplacer le binaire `coffre`. `PR_SET_DUMPABLE`
+  ferme la mémoire du processus aux autres programmes du compte, pas à root.
+- **Un swap non chiffré sur disque.** Le noyau peut écrire sur ce disque des pages du tmpfs et de la
+  mémoire de `coffre` (des secrets en clair), qui y restent après l'arrêt. `deverrouiller` affiche un
+  AVERTISSEMENT si un swap autre que zram est actif (`/proc/swaps`) ; zram, lui, reste en mémoire.
+- **Le retour en arrière.** Quelqu'un qui a accès à une ancienne sauvegarde du coffre peut la remettre à
+  la place de l'actuelle : elle s'ouvre avec le mot de passe de l'époque, et rien ne la distingue d'un
+  coffre à jour (pas de compteur de version). Un secret supprimé ou changé revient alors.
+- **Un conteneur déjà lancé, après un changement de secret.** Il garde l'ancien fichier monté tant qu'il
+  n'est pas redémarré ; comme l'ancienne valeur est écrasée de zéros au remplacement, il y lira des
+  zéros. Redémarrer les conteneurs concernés après `deverrouiller`.
+- **Un `fsync` du dossier qui échoue après un remplacement réussi.** Le nouveau coffre est déjà en
+  place, mais la commande annonce une erreur : relancer `coffre lister` pour voir l'état réel.
+- **Deux commandes exactement en même temps.** Le refus « le coffre a changé » relit le fichier juste
+  avant de l'écrire ; il reste une fenêtre de quelques microsecondes (pas de verrou sur le fichier).
+- **Les fichiers d'origine d'`importer`.** Ils restent en clair sur le disque (et dans ses sauvegardes) :
+  les supprimer après vérification ne suffit pas, il faut aussi changer ces mots de passe.
 
 ## Développer
 Rust ne tourne pas sur l'hôte : tout passe par un conteneur, construit depuis l'image officielle `rust`
@@ -59,8 +96,15 @@ scripts/conteneur.sh cargo test nom                  # n'importe quelle commande
 Le test de mémoire construit à part (`target/memoire`) un binaire avec la feature Cargo
 `point-de-controle` : sans `PR_SET_DUMPABLE`, et `deverrouiller` s'y arrête lui-même (SIGSTOP) une fois
 les secrets déposés et toutes les valeurs en clair libérées. Le script lit alors `/proc/<pid>/mem` et
-cherche le secret et le mot de passe (saisis par l'entrée standard, puis au terminal). Cette feature n'est
-jamais dans le binaire installé ; ne jamais lancer `cargo test` avec elle.
+cherche le secret et le mot de passe (saisis par l'entrée standard, puis au terminal), longs de 96
+caractères tirés au hasard. Cette feature n'est jamais dans le binaire installé ; ne jamais lancer `cargo
+test` avec elle.
+
+Saisie au terminal : `coffre` ouvre `/dev/tty`, coupe l'écho (`tcsetattr`, remis à la fin même après une
+erreur) et lit la ligne dans un tampon réservé une fois pour toutes. La crate `rpassword` a été retirée :
+elle accumulait la saisie dans un `String` qui grandit par réallocations, en laissant les anciens blocs
+non effacés.
+Toutes les commandes cargo des scripts passent `--locked` : `Cargo.lock` ne change jamais en silence.
 
 ## Format du fichier (version 1)
 En-tête en clair de 59 octets, authentifié comme données associées du chiffrement :

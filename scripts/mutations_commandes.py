@@ -6,8 +6,13 @@ est présent une seule fois, sur une seule ligne, tel que `cargo fmt` l'écrit.
 
 Non mutables utilement (aucun test ne peut les attraper, et c'est voulu) :
 - le refus d'une valeur vide dans `ajouter` : `contenu::encoder` la refuse aussi (message moins clair) ;
-- le refus d'un lien ou d'un dossier dans `lire_un_fichier` : `O_NOFOLLOW` puis la lecture échouent aussi
-  (deux protections pour une même règle).
+- le refus d'un lien ou d'un dossier dans `lire_un_fichier` : `O_NOFOLLOW`, le contrôle `is_file` du
+  descripteur puis la lecture échouent aussi (plusieurs protections pour une même règle) ; `O_NONBLOCK` et
+  `is_file` sur le descripteur ne servent que si le fichier est remplacé pendant l'import (une course) ;
+- les messages sur stderr (rappel d'`importer`, avertissement de `COFFRE_PARAMETRES_ESSAI`, swap) : leur
+  présence est vérifiée par les tests, les retirer est une évidence à la relecture ;
+- l'effacement du dossier quand `effacer` lui-même échoue après un dépôt raté (le message « lance coffre
+  verrouiller ») : il faudrait un `effacer` qui échoue (voir mutations_tmpfs.py).
 """
 
 MUTATIONS = [
@@ -33,4 +38,19 @@ MUTATIONS = [
     # V0.3 : PR_SET_DUMPABLE à 1 au lieu de 0 (= retiré) : la mémoire redevient lisible par les autres
     # processus du compte. Vérifié aussi par scripts/test-memoire.py (contrôle f).
     ("src/main.rs", "let (non_vidable, inutilise): (libc::c_ulong, libc::c_ulong) = (0, 0);", "let (non_vidable, inutilise): (libc::c_ulong, libc::c_ulong) = (1, 0);", "commandes : la_memoire_du_processus_est_fermee_aux_autres_processus"),
+    # Saisie au terminal : l'écho reste allumé, ou n'est pas remis après la saisie
+    ("src/commandes.rs", "sans_echo.c_lflag &= !libc::ECHO;", "sans_echo.c_lflag &= !0;", "commandes : au_terminal_la_saisie_n_a_pas_d_echo_et_le_terminal_est_remis (écho)"),
+    ("src/commandes.rs", "libc::tcsetattr(self.terminal.as_raw_fd(),", "libc::tcsetattr(-1,", "commandes : au_terminal_la_saisie_n_a_pas_d_echo_et_le_terminal_est_remis (remis)"),
+    # La borne de la saisie (64 KiB) neutralisée : la valeur trop longue arrive jusqu'à `encoder`, dont le
+    # message (« contenu du coffre abîmé ») est trompeur
+    ("src/commandes.rs", "if ligne.len() == VALEUR_MAX {", "if ligne.len() == VALEUR_MAX + 1 {", "commandes : ajouter_refuse_clairement_une_valeur_de_plus_de_64_kib"),
+    # Le contrôle « le coffre a changé » neutralisé : une commande concurrente est écrasée en silence
+    ("src/commandes.rs", "if fichier::lire(&self.chemin)? != self.lu {", "if fichier::lire(&self.chemin)? != self.lu && false {", "commandes : une_commande_concurrente_n_est_pas_ecrasee"),
+    # Dépôt raté en route : le dossier à moitié rempli n'est plus effacé
+    ("src/commandes.rs", "if tmpfs::effacer(&dossier).is_err() {", "if false {", "commandes : un_depot_rate_en_route_ne_laisse_aucun_secret"),
+    # Analyse de /proc/swaps faussée : zram compté comme un disque, ou l'en-tête pris pour un swap
+    ("src/commandes.rs", '.any(|chemin| !chemin.starts_with("/dev/zram"))', '.any(|chemin| chemin.starts_with("/dev/zram"))', "commandes : swap_sur_disque_voit_une_partition_ou_un_fichier"),
+    ("src/commandes.rs", ".skip(1) // l'en-tête", ".skip(0) // l'en-tête", "commandes : swap_sur_disque_ignore_zram_et_l_absence_de_swap"),
+    # L'aide par `print!` : panique sur une sortie fermée
+    ("src/main.rs", 'let _ = write!(io::stdout(), "{AIDE}");', 'print!("{AIDE}");', "commandes : l_aide_sur_une_sortie_fermee_ne_panique_pas"),
 ]

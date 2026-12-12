@@ -590,10 +590,15 @@ mod tests {
         // Tous les bits de droits, bit « sticky » compris (`/dev/mqueue` est en `1777`).
         let avant = fs::metadata(d).unwrap().permissions();
         let resultat = deposer(d, &liste(&[("a", b"valeur-fictive")]));
+        // Ce qui aurait été écrit (si le refus manquait) est noté, puis retiré AVANT les vérifications :
+        // un échec ne doit pas laisser de reste qui fausserait les lancements suivants dans ce conteneur.
+        let restes: Vec<&str> = [".a.tmp", ".a.ancien", "a"]
+            .into_iter()
+            .filter(|n| fs::remove_file(d.join(n)).is_ok())
+            .collect();
         fs::set_permissions(d, avant).unwrap();
         assert_eq!(resultat, Err(Erreur::Tmpfs("pas un tmpfs")));
-        assert!(fs::symlink_metadata(d.join(".a.tmp")).is_err());
-        assert!(fs::symlink_metadata(d.join("a")).is_err());
+        assert!(restes.is_empty(), "{restes:?}");
     }
 
     #[test]

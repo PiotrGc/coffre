@@ -2,8 +2,18 @@
 
 Utilisé par : scripts/mutations.py, qui charge la liste `MUTATIONS` de chaque fichier `mutations_*.py`.
 Ne lance rien tout seul. Format : (fichier, motif d'origine, remplacement, test qui doit échouer).
-Non couvert, et pourquoi : l'écrasement par des zéros avant suppression ne s'observe plus une fois le
-fichier supprimé ; il sera prouvé par le test mémoire de la V0.3.
+
+L'écrasement par des zéros ne s'observe plus une fois le fichier supprimé par son nom ; il s'observe
+encore par un descripteur ouvert AVANT (comme un conteneur déjà lancé) : c'est ce que fait
+`deposer_ecrase_l_ancienne_valeur_remplacee`.
+
+Non mutables utilement (aucun test ne peut les attraper, et c'est voulu) :
+- `effacer` qui garde la PREMIÈRE erreur et continue (`premiere.get_or_insert(e)` → `return Err(e)`) : il
+  faudrait une entrée impossible à retirer ; les tests tournent en root dans le conteneur, où toute
+  suppression réussit (pas de montage, pas d'attribut immuable possibles). Ce qui s'observe, c'est que
+  chaque GENRE d'entrée est retiré (dossier, lien) : mutations ci-dessous ;
+- le `remove_file` d'un `.nom.ancien` après un `rename` raté : il faudrait un `rename` qui échoue après un
+  `hard_link` réussi.
 """
 
 MUTATIONS = [
@@ -26,4 +36,15 @@ MUTATIONS = [
     ("src/tmpfs.rs", "fs::remove_file(chemin).map_err(echec)", "fs::metadata(chemin).map(|_| ()).map_err(echec)", "tmpfs : effacer_ne_laisse_rien"),
     # verrouiller : le dossier disparaît
     ("src/tmpfs.rs", "fs::remove_dir(dossier).map_err(", "fs::metadata(dossier).map(|_| ()).map_err(", "tmpfs : effacer_ne_laisse_rien"),
+    # verrouiller ne s'arrête pas au premier imprévu : un dossier (Docker) et un lien sont retirés aussi
+    ("src/tmpfs.rs", "} else if genre.is_dir() {", "} else if genre.is_dir() && false {", "tmpfs : effacer_traite_chaque_entree_meme_inattendue (dossier)"),
+    ("src/tmpfs.rs", "fs::remove_file(&chemin).map_err(echec)", "Ok(())", "tmpfs : effacer_traite_chaque_entree_meme_inattendue (lien)"),
+    # Les zéros eux-mêmes (pour tout fichier effacé), et l'ancienne valeur après un remplacement
+    ("src/tmpfs.rs", "io::copy(&mut io::repeat(0).take(longueur), &mut fichier)?;", "let _ = longueur;", "tmpfs : deposer_ecrase_l_ancienne_valeur_remplacee (zéros)"),
+    ("src/tmpfs.rs", "ecraser_puis_supprimer(&ancien)?;", "fs::remove_file(&ancien).map_err(echec)?;", "tmpfs : deposer_ecrase_l_ancienne_valeur_remplacee (ancien non écrasé)"),
+    ("src/tmpfs.rs", "Ok(()) => true,", "Ok(()) => false,", "tmpfs : deposer_ecrase_l_ancienne_valeur_remplacee (.a.ancien laissé)"),
+    # Une écriture ratée ne laisse pas son temporaire
+    ("src/tmpfs.rs", "let _ = ecraser_puis_supprimer(&temporaire);", "let _ = &temporaire;", "tmpfs : une_ecriture_ratee_ne_laisse_pas_de_temporaire"),
+    # Le dossier lui-même revérifié : un point de montage d'un autre système de fichiers est refusé
+    ("src/tmpfs.rs", "if !est_un_tmpfs(dossier)? {", "if !est_un_tmpfs(dossier)? && false {", "tmpfs : deposer_refuse_un_dossier_monte_qui_n_est_pas_un_tmpfs"),
 ]
