@@ -11,7 +11,7 @@ ni mot de passe n'y reste. Ne pas utiliser pour de vrais secrets avant la V1.0.
 ## Commandes
 ```sh
 export COFFRE_FICHIER=/chemin/absolu/coffre.chiffre   # obligatoire, pas de chemin par défaut
-coffre init                          # crée un coffre vide (mot de passe maître demandé deux fois)
+coffre init                          # crée un coffre vide (mot de passe maître : 12 caractères au moins, demandé deux fois)
 coffre ajouter <nom> [--remplacer]   # enregistre une valeur tapée sans écho
 coffre generer <nom> [--remplacer]   # 32 octets au hasard, en 64 caractères hexadécimaux, jamais affichés
 coffre lister                        # les noms, triés (jamais les valeurs)

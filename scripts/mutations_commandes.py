@@ -23,7 +23,10 @@ MUTATIONS = [
     ("src/main.rs", "commandes::generer(saisie, nom, true)", "commandes::generer(saisie, nom, false)", "commandes : generer_64_hexadecimaux_differents_jamais_affiches (main)"),
     # Confirmation du mot de passe ignorée, mot de passe vide accepté
     ("src/commandes.rs", "if *premier != *second {", "if false && *premier != *second {", "commandes : init_refuse_deux_saisies_differentes_ou_vides"),
-    ("src/commandes.rs", "if premier.is_empty() {", "if premier.is_empty() && false {", "commandes : init_refuse_deux_saisies_differentes_ou_vides (vide)"),
+    # Longueur minimale du mot de passe maître (décision de Piotr du 12/12/2026) : 11 caractères acceptés,
+    # puis octets comptés à la place des caractères (11 « é » = 22 octets passeraient).
+    ("src/commandes.rs", "if nombre_de_caracteres(&premier) < MOT_DE_PASSE_MIN {", "if nombre_de_caracteres(&premier) < MOT_DE_PASSE_MIN - 1 {", "commandes : init_exige_un_mot_de_passe_d_au_moins_12_caracteres (11 ASCII)"),
+    ("src/commandes.rs", "|texte| texte.chars().count())", "|texte| texte.len())", "commandes : init_exige_un_mot_de_passe_d_au_moins_12_caracteres (11 é)"),
     # changer-mot-de-passe : l'ancien sel réutilisé au lieu d'un nouveau
     ("src/commandes.rs", "&crypto::nouveau_sel()?, &coffre.entrees)?;", "&coffre.entete.sel, &coffre.entrees)?;", "commandes : changer_mot_de_passe_change_le_sel_et_garde_le_contenu"),
     # importer : tout-ou-rien cassé (un fichier refusé est sauté, un nom déjà présent est écrasé)

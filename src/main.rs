@@ -17,7 +17,7 @@ const AIDE: &str = "\
 usage : coffre [--mot-de-passe-stdin] <commande>
 
 commandes :
-  init                          crée un coffre vide (mot de passe maître demandé deux fois)
+  init                          crée un coffre vide (mot de passe maître : 12 caractères au moins, demandé deux fois)
   ajouter <nom> [--remplacer]   enregistre une valeur tapée sans écho
   generer <nom> [--remplacer]   enregistre 32 octets tirés au hasard (64 caractères hexadécimaux)
   lister                        affiche les noms des secrets, triés

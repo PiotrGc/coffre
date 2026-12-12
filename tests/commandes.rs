@@ -256,6 +256,42 @@ fn init_refuse_deux_saisies_differentes_ou_vides() {
     }
 }
 
+/// Décision de Piotr (12/12/2026) : un mot de passe maître neuf fait au moins 12 caractères. On compte des
+/// CARACTÈRES, pas des octets : « é » compte pour 1 (2 octets en UTF-8). Bornes testées : 11 refusé,
+/// 12 accepté, en ASCII et en lettres accentuées.
+#[test]
+fn init_exige_un_mot_de_passe_d_au_moins_12_caracteres() {
+    let bac = Bac::nouveau("init_longueur");
+    for court in ["onze-caract", &"é".repeat(11)] {
+        let sortie = bac.lancer(&["init"], &format!("{court}\n{court}\n"));
+        assert_eq!(code(&sortie), Some(2), "{court:?} : {}", erreur(&sortie));
+        assert!(
+            erreur(&sortie).contains("12 caractères"),
+            "{}",
+            erreur(&sortie)
+        );
+        assert!(!bac.coffre().exists(), "aucun coffre créé pour {court:?}");
+    }
+    for juste in ["douze-caract", &"é".repeat(12)] {
+        let bac = Bac::nouveau("init_longueur_ok");
+        bac.reussir(&["init"], &format!("{juste}\n{juste}\n"));
+        assert!(bac.coffre().exists(), "coffre créé pour {juste:?}");
+    }
+}
+
+#[test]
+fn changer_mot_de_passe_exige_12_caracteres_pour_le_nouveau() {
+    let bac = Bac::nouveau("changer_longueur");
+    bac.init();
+    let avant = fs::read(bac.coffre()).unwrap();
+    let refus = bac.lancer(
+        &["changer-mot-de-passe"],
+        &format!("{MDP}\nonze-caract\nonze-caract\n"),
+    );
+    assert_eq!(code(&refus), Some(2), "{}", erreur(&refus));
+    assert_eq!(fs::read(bac.coffre()).unwrap(), avant, "coffre inchangé");
+}
+
 // --- 2. ajouter, generer, lister, supprimer ---
 
 #[test]

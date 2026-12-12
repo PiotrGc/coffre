@@ -182,8 +182,21 @@ fn lire_une_ligne(mut entree: &File) -> Result<Zeroizing<Vec<u8>>, Erreur> {
     }
 }
 
-/// Demande un NOUVEAU mot de passe maître deux fois. Refuse s'il est vide ou si les deux saisies diffèrent
-/// (une faute de frappe invisible, sans écho, rendrait le coffre impossible à rouvrir).
+/// Longueur minimale d'un mot de passe maître NEUF, en caractères. Décision de Piotr du 12/12/2026 : tout le
+/// modèle « dépôt ou sauvegarde volés » repose sur ce mot de passe, qu'un attaquant peut essayer hors ligne.
+/// Seulement pour `init` et `changer-mot-de-passe` : un coffre existant s'ouvre toujours.
+pub const MOT_DE_PASSE_MIN: usize = 12;
+
+/// Nombre de caractères d'un mot de passe : « é » compte pour 1, pas pour ses 2 octets UTF-8.
+/// `from_utf8` regarde les octets sur place (aucune copie du mot de passe). Des octets qui ne sont pas de
+/// l'UTF-8 valide (rare : un clavier produit de l'UTF-8) sont comptés un par un.
+fn nombre_de_caracteres(mot_de_passe: &[u8]) -> usize {
+    std::str::from_utf8(mot_de_passe).map_or(mot_de_passe.len(), |texte| texte.chars().count())
+}
+
+/// Demande un NOUVEAU mot de passe maître deux fois. Refuse s'il fait moins de `MOT_DE_PASSE_MIN`
+/// caractères, ou si les deux saisies diffèrent (une faute de frappe invisible, sans écho, rendrait le
+/// coffre impossible à rouvrir).
 fn nouveau_mot_de_passe(
     saisie: Saisie,
     question: &str,
@@ -191,8 +204,11 @@ fn nouveau_mot_de_passe(
 ) -> Result<Zeroizing<Vec<u8>>, Erreur> {
     let premier = saisie.demander(question)?;
     let second = saisie.demander(confirmation)?;
-    if premier.is_empty() {
-        return Err(Erreur::Refus("mot de passe vide"));
+    // Le message ne dit pas la longueur tapée : même elle renseignerait sur le mot de passe.
+    if nombre_de_caracteres(&premier) < MOT_DE_PASSE_MIN {
+        return Err(Erreur::Refus(
+            "mot de passe maître trop court : 12 caractères au moins",
+        ));
     }
     if *premier != *second {
         return Err(Erreur::Refus("les deux saisies du mot de passe diffèrent"));
