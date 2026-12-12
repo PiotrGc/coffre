@@ -660,6 +660,24 @@ fn verrouiller_retire_tout_sans_demander_le_mot_de_passe() {
     assert_eq!(code(&encore), Some(0), "{}", erreur(&encore));
 }
 
+// Un échec PENDANT l'écriture des secrets (simulé par le crochet de test `COFFRE_ESSAI_ECHEC_DEPOT` sur le
+// second secret, `beta`, après l'écriture complète de `alpha`) ne laisse pas un dossier à moitié rempli.
+#[test]
+fn un_depot_rate_en_route_ne_laisse_aucun_secret() {
+    let bac = coffre_a_deux_secrets("depot_rate");
+    let xdg = Bac::tmpfs("depot_rate");
+    let mut c = bac.commande(&["deverrouiller"]);
+    c.env("XDG_RUNTIME_DIR", &xdg.0)
+        .env("COFFRE_ESSAI_ECHEC_DEPOT", "beta");
+    let sortie = executer(c, &format!("{MDP}\n"));
+    assert_eq!(code(&sortie), Some(2), "{}", erreur(&sortie));
+    assert!(
+        noms(&xdg.0).is_empty(),
+        "reste : {:?}",
+        noms(&xdg.0.join("coffre"))
+    );
+}
+
 // --- Saisie au terminal (le chemin de Piotr, sans `--mot-de-passe-stdin`) ---
 
 /// Ouvre un pseudo-terminal neuf : (maître, esclave). Le programme lancé reçoit l'esclave comme terminal ;

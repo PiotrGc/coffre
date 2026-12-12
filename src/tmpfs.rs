@@ -1,5 +1,6 @@
 //! Les secrets déverrouillés, déposés dans un tmpfs pour Docker Compose, puis effacés (décisions D15, D16).
-//! Utilisé par : plus tard les commandes `deverrouiller` (`deposer`) et `verrouiller` (`effacer`).
+//! Utilisé par : les commandes `deverrouiller` (`deposer`, et `effacer` après un dépôt raté) et
+//! `verrouiller` (`effacer`).
 //! Ne déchiffre rien et ne lit pas le coffre : il reçoit une liste de secrets déjà en clair et l'écrit.
 //!
 //! Disposition : `$XDG_RUNTIME_DIR/coffre/` (sur l'hôte `/run/user/1000/coffre/`), dossier en `700`, un
@@ -53,9 +54,12 @@ pub fn dossier_depuis_env() -> Result<PathBuf, Erreur> {
 /// Dépose chaque secret de `entrees` dans `dossier`, un fichier par secret, et retire les autres fichiers.
 ///
 /// Étapes, dans cet ordre : noms revalidés ; parent du dossier sur un tmpfs ; dossier créé ou vérifié, en
-/// `700` ; fichiers qui ne sont plus dans la liste effacés (D16) ; chaque secret écrit de façon atomique.
+/// `700`, et lui-même sur un tmpfs ; fichiers qui ne sont plus dans la liste effacés (D16) ; chaque secret
+/// écrit de façon atomique (l'ancienne valeur écrasée de zéros).
 /// Erreurs : `NomInvalide`, `Tmpfs` (pas un tmpfs, pas un vrai dossier, contenu inattendu), `Systeme`.
-/// Un refus aux deux premières étapes ne crée rien.
+/// Un refus aux deux premières étapes ne crée rien ; les refus (`Tmpfs`) arrivent tous avant l'écriture
+/// du premier secret. Un échec `Systeme` en route peut laisser une partie des secrets : l'appelant
+/// (`deverrouiller`) efface alors le dossier.
 pub fn deposer(dossier: &Path, entrees: &Entrees) -> Result<(), Erreur> {
     // Défense en profondeur : `contenu.rs` valide déjà les noms, mais ici un nom devient un nom de fichier.
     // Avec `[a-z0-9_]`, aucun nom ne sort du dossier (`../`) ni ne commence par `.` (nos temporaires).
@@ -73,6 +77,11 @@ pub fn deposer(dossier: &Path, entrees: &Entrees) -> Result<(), Erreur> {
     }
 
     preparer_dossier(dossier)?;
+    // Le dossier lui-même, maintenant qu'il existe : un dossier `coffre/` déjà présent peut être un point
+    // de montage d'un autre système de fichiers (un disque) posé dans le tmpfs du parent.
+    if !est_un_tmpfs(dossier)? {
+        return Err(Erreur::Tmpfs("pas un tmpfs"));
+    }
 
     // D16 : un secret retiré du coffre ne doit pas survivre ici. Tout fichier dont le nom n'est pas dans la
     // liste est effacé : secret retiré, temporaire laissé par une écriture interrompue, nom invalide (les
@@ -93,10 +102,17 @@ pub fn deposer(dossier: &Path, entrees: &Entrees) -> Result<(), Erreur> {
     Ok(())
 }
 
-/// Efface le dossier des secrets : chaque fichier est écrasé avec des zéros puis supprimé, puis le dossier.
+/// Efface le dossier des secrets : chaque entrée est retirée selon son genre, puis le dossier lui-même.
 ///
-/// Dossier absent : rien à faire, `Ok`. Erreurs : `Tmpfs` si `dossier` n'est pas un vrai dossier (un lien
-/// symbolique est refusé sans rien toucher) ou s'il contient autre chose que des fichiers ; `Systeme`.
+/// Ne s'arrête JAMAIS au premier problème (retirer des secrets de la mémoire passe avant tout) : chaque
+/// entrée est traitée, la première erreur est gardée et rendue à la fin. Par genre d'entrée :
+/// - fichier ordinaire (un secret) : écrasé avec des zéros, puis supprimé ;
+/// - dossier (Docker en crée un, vide, à la place d'un secret absent qu'il doit monter) : supprimé avec
+///   son contenu (`remove_dir_all`, sans zéros : le coffre n'y a rien écrit) ;
+/// - lien symbolique ou autre (tube nommé…) : le nom est supprimé, la cible d'un lien n'est pas suivie.
+///
+/// Dossier absent : rien à faire, `Ok`. Erreurs : `Tmpfs` si `dossier` lui-même n'est pas un vrai dossier
+/// (un lien symbolique est refusé sans rien toucher) ; sinon la première erreur rencontrée (`Systeme`).
 pub fn effacer(dossier: &Path) -> Result<(), Erreur> {
     // `symlink_metadata` décrit le chemin lui-même, sans suivre un lien symbolique (contrairement à
     // `metadata`) : un lien vers un autre dossier est vu comme un lien, donc refusé.
@@ -108,10 +124,36 @@ pub fn effacer(dossier: &Path) -> Result<(), Erreur> {
     if !infos.is_dir() {
         return Err(Erreur::Tmpfs("pas un vrai dossier"));
     }
-    for entree in lire_le_dossier(dossier)? {
-        ecraser_puis_supprimer(&entree.path())?;
+    let lister = |e| systeme("lister le dossier des secrets", e);
+    // `Option` : `None` tant que tout va bien ; `get_or_insert` ne garde que la PREMIÈRE erreur.
+    let mut premiere = None;
+    for entree in fs::read_dir(dossier).map_err(lister)? {
+        // `and_then` : n'efface l'entrée que si elle a pu être lue ; une erreur de l'un ou l'autre est notée.
+        if let Err(e) = entree.map_err(lister).and_then(|e| effacer_une_entree(&e)) {
+            premiere.get_or_insert(e);
+        }
     }
-    fs::remove_dir(dossier).map_err(|e| systeme("supprimer le dossier des secrets", e))
+    let fin = fs::remove_dir(dossier).map_err(|e| systeme("supprimer le dossier des secrets", e));
+    match premiere {
+        Some(e) => Err(e),
+        None => fin,
+    }
+}
+
+/// Retire une entrée du dossier des secrets selon son genre (voir `effacer`). Erreurs : `Systeme`.
+fn effacer_une_entree(entree: &fs::DirEntry) -> Result<(), Erreur> {
+    let echec = |e| systeme("effacer une entrée du dossier des secrets", e);
+    // `DirEntry::file_type` ne suit pas les liens : un lien est vu comme un lien, jamais comme sa cible.
+    let genre = entree.file_type().map_err(echec)?;
+    let chemin = entree.path();
+    if genre.is_file() {
+        ecraser_puis_supprimer(&chemin)
+    } else if genre.is_dir() {
+        // `remove_dir_all` ne suit pas les liens symboliques qu'il trouve à l'intérieur.
+        fs::remove_dir_all(&chemin).map_err(echec)
+    } else {
+        fs::remove_file(&chemin).map_err(echec)
+    }
 }
 
 /// Vrai si `chemin` est sur un tmpfs (un système de fichiers en mémoire, jamais écrit sur un disque).
@@ -166,10 +208,11 @@ fn preparer_dossier(dossier: &Path) -> Result<(), Erreur> {
         .map_err(|e| systeme("mettre les droits du dossier des secrets", e))
 }
 
-/// Les entrées du dossier, à condition que ce soient toutes des fichiers ordinaires.
+/// Les entrées du dossier, à condition que ce soient toutes des fichiers ordinaires (pour `deposer`).
 /// Erreurs : `Tmpfs` pour un sous-dossier, un lien symbolique ou autre chose ; `Systeme`.
 /// Pourquoi refuser : le coffre n'y met que des fichiers ; autre chose veut dire qu'on s'est trompé de
 /// dossier ou que quelqu'un y a touché, et on ne doit pas écrire des zéros à travers un lien.
+/// `effacer`, lui, ne refuse rien : il retire chaque entrée selon son genre.
 fn lire_le_dossier(dossier: &Path) -> Result<Vec<fs::DirEntry>, Erreur> {
     let mut entrees = Vec::new();
     for entree in fs::read_dir(dossier).map_err(|e| systeme("lister le dossier des secrets", e))? {
@@ -191,38 +234,69 @@ fn lire_le_dossier(dossier: &Path) -> Result<Vec<fs::DirEntry>, Erreur> {
 /// Écrit des zéros sur toute la longueur du fichier, force l'écriture, puis supprime le fichier.
 ///
 /// Pourquoi écraser avant de supprimer : supprimer retire seulement le nom ; les pages du tmpfs qui
-/// contenaient le secret seraient rendues au noyau sans être vidées. Erreurs : `Systeme`.
+/// contenaient le secret seraient rendues au noyau sans être vidées.
+/// La suppression est tentée même si l'écrasement échoue : un fichier supprimé vaut mieux qu'un fichier
+/// laissé. Erreurs : `Systeme` (celle de l'écrasement en premier).
 fn ecraser_puis_supprimer(chemin: &Path) -> Result<(), Erreur> {
     let echec = |e| systeme("effacer un fichier de secret", e);
+    let ecrasement = ecraser(chemin).map_err(echec);
+    let suppression = fs::remove_file(chemin).map_err(echec);
+    // `and` : la première erreur des deux, ou `Ok` si les deux ont réussi.
+    ecrasement.and(suppression)
+}
+
+/// Écrit des zéros sur toute la longueur du fichier et attend qu'ils soient écrits.
+fn ecraser(chemin: &Path) -> io::Result<()> {
     // `O_NOFOLLOW` : si le fichier a été remplacé par un lien entre-temps, `open` échoue au lieu d'écrire
     // des zéros dans la cible du lien. Pas de `truncate` : on écrit par-dessus les octets existants.
     let mut fichier = OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(chemin)
-        .map_err(echec)?;
-    let longueur = fichier.metadata().map_err(echec)?.len();
+        .open(chemin)?;
+    let longueur = fichier.metadata()?.len();
     // `io::repeat(0)` est une source infinie de zéros ; `take` la coupe à la longueur du fichier.
-    io::copy(&mut io::repeat(0).take(longueur), &mut fichier).map_err(echec)?;
-    fichier.sync_all().map_err(echec)?;
-    fs::remove_file(chemin).map_err(echec)
+    io::copy(&mut io::repeat(0).take(longueur), &mut fichier)?;
+    fichier.sync_all()
 }
 
 /// Écrit `valeur` dans `dossier/nom`, de façon atomique : un lecteur (un conteneur qui démarre) voit
-/// l'ancienne valeur entière ou la nouvelle entière, jamais un fichier à moitié écrit.
+/// l'ancienne valeur entière ou la nouvelle entière, jamais un fichier à moitié écrit, ni un mélange.
 ///
 /// Comment : écrire un temporaire caché (`.nom.tmp`) dans le même dossier, le forcer sur le support
-/// (`sync_all`), puis le renommer : `rename(2)` remplace le fichier final d'un seul coup.
-/// Erreurs : `Systeme`. Un temporaire laissé par une erreur est retiré au `deposer` suivant.
+/// (`sync_all`), puis le poser à la place de l'ancien (`remplacer`).
+/// Erreurs : `Systeme`. En cas d'erreur, le temporaire (le secret en clair) est écrasé et supprimé, au
+/// mieux ; ce qui resterait malgré tout est retiré au `deposer` suivant.
 fn ecrire_atomique(dossier: &Path, nom: &str, valeur: &[u8]) -> Result<(), Erreur> {
-    let echec = |e| systeme("écrire un fichier de secret", e);
     let temporaire = dossier.join(format!(".{nom}.tmp"));
+    #[allow(unused_mut)] // `mut` ne sert qu'au crochet de test, absent du build `--release`
+    let mut resultat = ecrire_temporaire(&temporaire, valeur);
+    // Crochet de TEST (`tests/commandes.rs`, `un_depot_rate_en_route_ne_laisse_aucun_secret`) : échec
+    // simulé, temporaire déjà écrit, pour le secret nommé dans la variable. Absent du build `--release`.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("COFFRE_ESSAI_ECHEC_DEPOT").is_some_and(|v| v == nom) {
+        resultat = Err(systeme(
+            "écrire un fichier de secret",
+            io::Error::other("essai"),
+        ));
+    }
+    let resultat = resultat.and_then(|()| remplacer(&temporaire, dossier, nom));
+    if resultat.is_err() {
+        // Au mieux (« best-effort ») : l'erreur rendue reste celle de l'écriture. Après un remplacement
+        // réussi, le temporaire n'existe plus : rien à faire.
+        let _ = ecraser_puis_supprimer(&temporaire);
+    }
+    resultat
+}
+
+/// Crée `temporaire` en `644` avec exactement les octets de `valeur`, et attend qu'ils soient écrits.
+fn ecrire_temporaire(temporaire: &Path, valeur: &[u8]) -> Result<(), Erreur> {
+    let echec = |e| systeme("écrire un fichier de secret", e);
     // `create_new` : échoue si le chemin existe déjà, même en lien symbolique (`O_EXCL`) ; on ne
     // réutilise jamais un fichier qu'on n'a pas créé.
     let mut fichier = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temporaire)
+        .open(temporaire)
         .map_err(echec)?;
     // Droits posés explicitement : à la création, le `umask` du processus les aurait modifiés.
     fichier
@@ -230,8 +304,37 @@ fn ecrire_atomique(dossier: &Path, nom: &str, valeur: &[u8]) -> Result<(), Erreu
         .map_err(echec)?;
     // Exactement les octets du secret : pas de retour à la ligne ajouté.
     fichier.write_all(valeur).map_err(echec)?;
-    fichier.sync_all().map_err(echec)?;
-    fs::rename(&temporaire, dossier.join(nom)).map_err(echec)
+    fichier.sync_all().map_err(echec)
+}
+
+/// Pose `temporaire` au nom `dossier/nom`. Si une ancienne valeur existe, elle est ensuite écrasée avec
+/// des zéros (un conteneur qui l'a encore ouverte y lira des zéros, plus le secret).
+///
+/// Comment : un second nom caché (`.nom.ancien`, `hard_link`) garde l'ancien fichier joignable ;
+/// `rename(2)` remplace le nom d'un seul coup (les lecteurs voient l'ancien OU le nouveau) ; puis l'ancien
+/// est écrasé et supprimé par son nom caché. Erreurs : `Systeme`.
+fn remplacer(temporaire: &Path, dossier: &Path, nom: &str) -> Result<(), Erreur> {
+    let echec = |e| systeme("écrire un fichier de secret", e);
+    let cible = dossier.join(nom);
+    let ancien = dossier.join(format!(".{nom}.ancien"));
+    // `hard_link` ne suit pas un lien symbolique (`deposer` les refuse de toute façon avant).
+    let ancien_existe = match fs::hard_link(&cible, &ancien) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false, // premier dépôt de ce secret
+        Err(e) => return Err(echec(e)),
+    };
+    if let Err(e) = fs::rename(temporaire, &cible) {
+        if ancien_existe {
+            // Surtout PAS de zéros ici : `.nom.ancien` est le MÊME fichier que la cible, toujours en
+            // service. On retire seulement ce second nom.
+            let _ = fs::remove_file(&ancien);
+        }
+        return Err(echec(e));
+    }
+    if ancien_existe {
+        ecraser_puis_supprimer(&ancien)?;
+    }
+    Ok(())
 }
 
 /// Transforme une erreur du système en `Erreur::Systeme`, en ne gardant que son genre (`NotFound`…).
@@ -426,6 +529,71 @@ mod tests {
         assert!(matches!(resultat, Err(Erreur::Tmpfs(_))), "{resultat:?}");
         assert_eq!(fs::read(cible.join("a")).unwrap(), b"intact");
         assert!(fs::symlink_metadata(bac.coffre()).unwrap().is_symlink());
+    }
+
+    // Docker crée un DOSSIER vide à la place d'un secret absent qu'il doit monter : `verrouiller` doit
+    // quand même tout retirer, chaque entrée selon son genre, sans s'arrêter au premier imprévu.
+    #[test]
+    fn effacer_traite_chaque_entree_meme_inattendue() {
+        let bac = Bac::tmpfs("efface_tout");
+        let d = bac.coffre();
+        deposer(&d, &liste(&[("a", b"valeur-fictive"), ("z", b"autre")])).unwrap();
+        fs::create_dir(d.join("vide_par_docker")).unwrap();
+        fs::create_dir(d.join("plein")).unwrap();
+        fs::write(d.join("plein").join("x"), b"y").unwrap();
+        // Un lien vers un fichier HORS du dossier : le lien est retiré, sa cible n'est pas touchée.
+        let cible = bac.0.join("cible");
+        fs::write(&cible, b"intact").unwrap();
+        symlink(&cible, d.join("lien")).unwrap();
+        assert_eq!(effacer(&d), Ok(()));
+        assert_eq!(noms(&bac.0), ["cible"]);
+        assert_eq!(fs::read(&cible).unwrap(), b"intact");
+    }
+
+    // Un conteneur déjà lancé garde l'ancien fichier ouvert (monté) : après un remplacement, il doit y lire
+    // des zéros, pas l'ancienne valeur. Seul effet observable de l'écrasement : un fichier supprimé ne se
+    // relit plus par son nom, mais encore par un descripteur ouvert avant.
+    #[test]
+    fn deposer_ecrase_l_ancienne_valeur_remplacee() {
+        let bac = Bac::tmpfs("remplace");
+        let d = bac.coffre();
+        deposer(&d, &liste(&[("a", b"ancienne-valeur")])).unwrap();
+        let mut deja_ouvert = fs::File::open(d.join("a")).unwrap();
+        deposer(&d, &liste(&[("a", b"nouvelle")])).unwrap();
+        let mut vu = Vec::new();
+        deja_ouvert.read_to_end(&mut vu).unwrap();
+        assert_eq!(vu, [0u8; 15], "l'ancienne valeur n'a pas été écrasée");
+        assert_eq!(fs::read(d.join("a")).unwrap(), b"nouvelle");
+        assert_eq!(noms(&d), ["a"], "ni .a.ancien ni .a.tmp ne doivent rester");
+    }
+
+    // Une écriture qui échoue en route ne laisse pas son temporaire (le secret en clair) derrière elle.
+    #[test]
+    fn une_ecriture_ratee_ne_laisse_pas_de_temporaire() {
+        let bac = Bac::tmpfs("ratee");
+        // Un dossier non vide au nom du secret : il ne peut pas être remplacé par un fichier.
+        fs::create_dir_all(bac.0.join("a").join("plein")).unwrap();
+        assert!(ecrire_atomique(&bac.0, "a", b"valeur-fictive").is_err());
+        assert_eq!(noms(&bac.0), ["a"]);
+    }
+
+    // Le parent est un tmpfs, mais le dossier lui-même est un point de montage d'un autre système de
+    // fichiers : refusé. Dans le conteneur, `/dev` est un tmpfs et `/dev/mqueue` un point de montage
+    // `mqueue` (les tests tournent dans le conteneur seulement, en root). Ses droits sont remis après.
+    #[test]
+    fn deposer_refuse_un_dossier_monte_qui_n_est_pas_un_tmpfs() {
+        let d = Path::new("/dev/mqueue");
+        assert!(
+            est_un_tmpfs(Path::new("/dev")).unwrap() && !est_un_tmpfs(d).unwrap(),
+            "précondition : /dev en tmpfs, /dev/mqueue non"
+        );
+        // Tous les bits de droits, bit « sticky » compris (`/dev/mqueue` est en `1777`).
+        let avant = fs::metadata(d).unwrap().permissions();
+        let resultat = deposer(d, &liste(&[("a", b"valeur-fictive")]));
+        fs::set_permissions(d, avant).unwrap();
+        assert_eq!(resultat, Err(Erreur::Tmpfs("pas un tmpfs")));
+        assert!(fs::symlink_metadata(d.join(".a.tmp")).is_err());
+        assert!(fs::symlink_metadata(d.join("a")).is_err());
     }
 
     #[test]

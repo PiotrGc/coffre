@@ -424,7 +424,21 @@ pub fn deverrouiller(saisie: Saisie) -> Result<(), Erreur> {
     // le texte déchiffré l'ont déjà été, à la fin de `ouvrir` et de `crypto::dechiffrer`.
     {
         let coffre = ouvrir(saisie)?;
-        tmpfs::deposer(&dossier, &coffre.entrees)?;
+        match tmpfs::deposer(&dossier, &coffre.entrees) {
+            // Échec du système en route (écriture d'un secret…) : ne pas laisser un dossier à moitié
+            // rempli. Les refus (`Tmpfs`, `NomInvalide`) arrivent AVANT toute écriture et ne touchent à
+            // rien : on n'efface pas, par exemple, un dossier inattendu qu'on vient de refuser.
+            // `e @ motif` : donne le nom `e` à la valeur qui correspond au motif.
+            Err(e @ Erreur::Systeme { .. }) => {
+                if tmpfs::effacer(&dossier).is_err() {
+                    eprintln!(
+                        "coffre : le dossier des secrets n'a pas pu être effacé : lance `coffre verrouiller`"
+                    );
+                }
+                return Err(e);
+            }
+            resultat => resultat?,
+        }
     }
     // Feature `point-de-controle` (test de mémoire seulement, jamais dans le binaire installé) : ici, plus
     // aucune valeur en clair n'est censée rester en mémoire. Le processus s'arrête lui-même ;
