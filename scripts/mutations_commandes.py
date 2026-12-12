@@ -1,4 +1,4 @@
-"""Mutations des commandes (`src/commandes.rs` et `src/main.rs`, V0.2).
+"""Mutations des commandes (`src/commandes.rs` et `src/main.rs`, V0.2 et V0.3).
 
 Utilisé par : scripts/mutations.py, qui charge la liste `MUTATIONS` de chaque fichier `mutations_*.py`.
 Ne lance rien tout seul. Format : (fichier, motif d'origine, remplacement, test qui doit échouer). Le motif
@@ -30,4 +30,7 @@ MUTATIONS = [
     ("src/commandes.rs", "if coffre.entrees.remove(nom).is_none() {", "if coffre.entrees.remove(nom).is_some() && false {", "commandes : supprimer_un_nom_absent_echoue"),
     # La variable d'essai inversée : sans elle, on prendrait les réglages d'essai (64 MiB) pour un vrai coffre
     ("src/commandes.rs", 'if std::env::var_os("COFFRE_PARAMETRES_ESSAI").is_some() {', 'if std::env::var_os("COFFRE_PARAMETRES_ESSAI").is_none() {', "commandes : sans_la_variable_d_essai_les_reglages_sont_ceux_de_crypto"),
+    # V0.3 : PR_SET_DUMPABLE à 1 au lieu de 0 (= retiré) : la mémoire redevient lisible par les autres
+    # processus du compte. Vérifié aussi par scripts/test-memoire.py (contrôle f).
+    ("src/main.rs", "let (non_vidable, inutilise): (libc::c_ulong, libc::c_ulong) = (0, 0);", "let (non_vidable, inutilise): (libc::c_ulong, libc::c_ulong) = (1, 0);", "commandes : la_memoire_du_processus_est_fermee_aux_autres_processus"),
 ]

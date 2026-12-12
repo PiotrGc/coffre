@@ -10,6 +10,8 @@ scripts/conteneur.sh sh -c '
     set -e
     cargo fmt --check
     cargo clippy --all-targets --quiet -- -D warnings
+    # Le code de la feature du test de mémoire (scripts/test-memoire.py) doit rester propre lui aussi.
+    cargo clippy --features point-de-controle --target-dir target/memoire --quiet -- -D warnings
     cargo test --quiet
     # Les crochets de test (`#[cfg(debug_assertions)]`) ne doivent pas exister dans le binaire installé :
     # on cherche le nom de leurs variables dans le binaire --release. Témoin : COFFRE_FICHIER, lui, y est

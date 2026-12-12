@@ -6,7 +6,6 @@
 //! affichée) ; 2 toute autre erreur (le message de l'`Erreur`, préfixé de `coffre : `, sur stderr).
 
 use std::ffi::OsString;
-use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -24,15 +23,21 @@ commandes :
   supprimer <nom>               retire un secret
   changer-mot-de-passe          change le mot de passe maître (et le sel)
   importer <dossier>            importe un secret par fichier du dossier (tout ou rien)
+  deverrouiller                 dépose les secrets dans $XDG_RUNTIME_DIR/coffre (un tmpfs)
+  verrouiller                   efface $XDG_RUNTIME_DIR/coffre (sans mot de passe)
   aide                          affiche cette aide
 
 noms : 1 à 64 caractères parmi a-z, 0-9 et _
-variable : COFFRE_FICHIER, chemin absolu du coffre (obligatoire)
+variables : COFFRE_FICHIER, chemin absolu du coffre (obligatoire) ;
+            XDG_RUNTIME_DIR, posée par systemd (deverrouiller, verrouiller)
 --mot-de-passe-stdin : lit chaque saisie sur l'entrée standard, une ligne par question (tests)
 ";
 
 fn main() -> ExitCode {
     // Tout au début, avant de lire le moindre secret.
+    // `#[cfg(not(feature = …))]` : SAUF avec la feature `point-de-controle` (test de mémoire seulement,
+    // jamais dans le binaire installé), où `scripts/test-memoire.py` doit pouvoir lire notre mémoire.
+    #[cfg(not(feature = "point-de-controle"))]
     if let Err(e) = fermer_la_memoire() {
         eprintln!("coffre : fermer la mémoire du processus : {}", e.kind());
         return ExitCode::from(2);
@@ -68,6 +73,8 @@ fn main() -> ExitCode {
         [Some("changer-mot-de-passe")] => commandes::changer_mot_de_passe(saisie),
         // Le dossier est pris tel quel (`OsString`), même s'il n'est pas de l'UTF-8.
         [Some("importer"), _] => commandes::importer(saisie, Path::new(&arguments[1])),
+        [Some("deverrouiller")] => commandes::deverrouiller(saisie),
+        [Some("verrouiller")] => commandes::verrouiller(),
         _ => {
             eprint!("{AIDE}");
             return ExitCode::from(1);
@@ -91,7 +98,9 @@ fn main() -> ExitCode {
 /// ne peut plus être ouvert ni le processus tracé (`ptrace`) par un autre programme du même compte ; seul
 /// un programme avec la capacité `CAP_SYS_PTRACE` (root sur l'hôte, en pratique) le peut encore.
 /// Erreur : celle du système si l'appel échoue (le programme s'arrête alors, sans rien lire).
-fn fermer_la_memoire() -> io::Result<()> {
+/// Absente avec la feature `point-de-controle` (voir `main`).
+#[cfg(not(feature = "point-de-controle"))]
+fn fermer_la_memoire() -> std::io::Result<()> {
     // Les arguments d'un appel C « variadique » (`prctl(int, ...)`) ne sont pas convertis : on les passe
     // dans le type que le noyau lit, `unsigned long`. 0 = `SUID_DUMP_DISABLE` ; les autres sont inutilisés.
     let (non_vidable, inutilise): (libc::c_ulong, libc::c_ulong) = (0, 0);
@@ -108,7 +117,7 @@ fn fermer_la_memoire() -> io::Result<()> {
         )
     };
     if retour == -1 {
-        return Err(io::Error::last_os_error());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }

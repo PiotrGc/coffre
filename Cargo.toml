@@ -24,6 +24,12 @@ libc = "0.2.191"
 # Saisie du mot de passe maître sans écho dans le terminal. 7.5.5 publiée le 10/11/2026.
 rpassword = "7.5.5"
 
+[features]
+# TEST DE MÉMOIRE SEULEMENT (scripts/test-memoire.py), jamais dans le binaire installé : `coffre` ne ferme
+# pas sa mémoire (pas de `PR_SET_DUMPABLE`) et `deverrouiller` s'arrête lui-même (SIGSTOP) une fois les
+# secrets déposés et libérés, pour qu'un script lise sa mémoire et y cherche ce qui reste.
+point-de-controle = []
+
 # Argon2 (et Blake2, qu'il utilise) optimisés même dans le build de développement (`cargo test`) : non
 # optimisé, Argon2 est des dizaines de fois plus lent, et chaque test d'intégration lance plusieurs
 # dérivations. Ne change rien au binaire installé (`--release` est déjà optimisé).

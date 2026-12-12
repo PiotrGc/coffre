@@ -1,6 +1,6 @@
-//! Les commandes de `coffre` (V0.2) : `init`, `ajouter`, `generer`, `lister`, `supprimer`,
-//! `changer-mot-de-passe`, `importer`. Chacune demande ce qu'il faut, appelle la bibliothèque, écrit le
-//! coffre.
+//! Les commandes de `coffre` : `init`, `ajouter`, `generer`, `lister`, `supprimer`,
+//! `changer-mot-de-passe`, `importer` (V0.2), `deverrouiller` et `verrouiller` (V0.3). Chacune demande ce
+//! qu'il faut, appelle la bibliothèque, écrit le coffre (ou le dossier des secrets en mémoire).
 //! Utilisé par : `main.rs`, qui lit les arguments et appelle ici la fonction de la commande.
 //! Ne lit pas les arguments (c'est `main.rs`), ne chiffre rien lui-même (c'est `crypto.rs`), n'écrit le
 //! coffre que par `fichier.rs`.
@@ -25,6 +25,7 @@ use crate::erreur::Erreur;
 use crate::fichier;
 use crate::nom;
 use crate::secret::Secret;
+use crate::tmpfs;
 
 /// Octets tirés au hasard par `generer` : 32 octets = 256 bits, écrits en 64 caractères hexadécimaux.
 pub const OCTETS_GENERES: usize = 32;
@@ -336,6 +337,46 @@ pub fn importer(saisie: Saisie, dossier: &Path) -> Result<(), Erreur> {
     // `append` déplace toutes les entrées de `nouveaux` dans le coffre (sans copier les valeurs).
     coffre.entrees.append(&mut nouveaux);
     coffre.enregistrer()
+}
+
+/// `coffre deverrouiller` : ouvre le coffre et dépose chaque secret dans `$XDG_RUNTIME_DIR/coffre/`, un
+/// tmpfs (en mémoire, jamais sur le disque), où Docker Compose les monte dans les conteneurs. Un secret
+/// retiré du coffre disparaît de ce dossier (`tmpfs::deposer`).
+/// Erreurs : `XDG_RUNTIME_DIR` absente ou relative, pas un tmpfs (`Tmpfs`), et celles de l'ouverture.
+pub fn deverrouiller(saisie: Saisie) -> Result<(), Erreur> {
+    // Le dossier d'abord : une variable absente est refusée avant qu'on tape le mot de passe.
+    let dossier = tmpfs::dossier_depuis_env()?;
+    // Bloc : à sa fin, le coffre ouvert (liste en clair, clé) est libéré, donc effacé. Le mot de passe et
+    // le texte déchiffré l'ont déjà été, à la fin de `ouvrir` et de `crypto::dechiffrer`.
+    {
+        let coffre = ouvrir(saisie)?;
+        tmpfs::deposer(&dossier, &coffre.entrees)?;
+    }
+    // Feature `point-de-controle` (test de mémoire seulement, jamais dans le binaire installé) : ici, plus
+    // aucune valeur en clair n'est censée rester en mémoire. Le processus s'arrête lui-même ;
+    // `scripts/test-memoire.py` lit alors sa mémoire et y cherche le secret et le mot de passe.
+    #[cfg(feature = "point-de-controle")]
+    point_de_controle();
+    Ok(())
+}
+
+/// Arrête le processus (SIGSTOP) jusqu'à ce qu'un autre le réveille (SIGCONT) ou le tue (SIGKILL).
+/// N'existe qu'avec la feature `point-de-controle`.
+#[cfg(feature = "point-de-controle")]
+fn point_de_controle() {
+    // SÛR : `raise` envoie un signal au processus lui-même ; aucun pointeur, aucune mémoire touchée.
+    // SIGSTOP ne peut être ni intercepté ni ignoré. 0 = signal envoyé ; sinon on s'arrête net, car le test
+    // de mémoire ne doit pas croire qu'il a lu un processus arrêté au bon endroit.
+    let retour = unsafe { libc::raise(libc::SIGSTOP) };
+    assert_eq!(retour, 0, "raise(SIGSTOP) a échoué");
+}
+
+/// `coffre verrouiller` : efface le dossier des secrets déverrouillés (des zéros sur chaque fichier, puis
+/// suppression). Sans mot de passe : retirer des secrets de la mémoire ne doit jamais être bloqué.
+/// Dossier absent : rien à faire, pas une erreur. Erreurs : celles de `tmpfs::dossier_depuis_env` et
+/// `tmpfs::effacer`.
+pub fn verrouiller() -> Result<(), Erreur> {
+    tmpfs::effacer(&tmpfs::dossier_depuis_env()?)
 }
 
 /// Lit un fichier du dossier d'import. Sortie : (nom du secret = nom du fichier, valeur = son contenu,

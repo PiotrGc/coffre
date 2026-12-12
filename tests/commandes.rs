@@ -11,9 +11,13 @@
 //! - toutes les valeurs et tous les mots de passe sont FICTIFS, et `executer` vérifie à CHAQUE lancement
 //!   qu'aucun d'eux n'apparaît sur stdout ou stderr ;
 //! - les tests tournent en root dans le conteneur : root lit tout, donc on vérifie les droits par leurs bits.
+//!
+//! Désactivé avec la feature `point-de-controle` (test de mémoire seulement) : `deverrouiller` s'y arrête
+//! lui-même (SIGSTOP) et la mémoire n'y est pas fermée ; ces tests resteraient bloqués ou échoueraient.
+#![cfg(not(feature = "point-de-controle"))]
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 // `ExitStatusExt` (Unix) : donne `signal()`, le numéro du signal qui a tué un processus.
 use std::os::unix::process::ExitStatusExt;
@@ -56,11 +60,21 @@ const MESSAGE_MAUVAIS_MDP: &str = "mot de passe incorrect, ou fichier du coffre 
 struct Bac(PathBuf);
 
 impl Bac {
+    /// Un bac sous `/tmp` (dans le conteneur : un overlay sur le disque, PAS un tmpfs).
     fn nouveau(test: &str) -> Bac {
+        Bac::sous(&std::env::temp_dir(), test)
+    }
+
+    /// Un bac sous `/dev/shm` (un tmpfs dans le conteneur) : il joue le rôle de `$XDG_RUNTIME_DIR`.
+    fn tmpfs(test: &str) -> Bac {
+        Bac::sous(Path::new("/dev/shm"), test)
+    }
+
+    fn sous(base: &Path, test: &str) -> Bac {
         // `static` + atomique : un compteur partagé par les tests qui tournent en parallèle.
         static COMPTEUR: AtomicUsize = AtomicUsize::new(0);
         let n = COMPTEUR.fetch_add(1, Ordering::Relaxed);
-        let chemin = std::env::temp_dir().join(format!(
+        let chemin = base.join(format!(
             "coffre-commandes-{}-{n}-{test}",
             std::process::id()
         ));
@@ -558,4 +572,114 @@ fn un_mauvais_mot_de_passe_est_refuse() {
 fn aucune_fuite_voit_une_fuite() {
     let sortie = Command::new("echo").arg(VALEUR_A).output().unwrap();
     aucune_fuite(&sortie, FICTIFS);
+}
+
+// --- V0.3 : deverrouiller, verrouiller ---
+
+/// Lance `coffre <arguments>` avec `XDG_RUNTIME_DIR` = `xdg` (un bac de test, jamais `/run/user/…`).
+fn lancer_avec_xdg(bac: &Bac, xdg: &Path, arguments: &[&str], entree: &str) -> Output {
+    let mut c = bac.commande(arguments);
+    c.env("XDG_RUNTIME_DIR", xdg);
+    executer(c, entree)
+}
+
+/// Un coffre avec deux secrets fictifs, `alpha` et `beta`.
+fn coffre_a_deux_secrets(test: &str) -> Bac {
+    let bac = Bac::nouveau(test);
+    bac.init();
+    bac.reussir(&["ajouter", "alpha"], &format!("{MDP}\n{VALEUR_A}\n"));
+    bac.reussir(&["ajouter", "beta"], &format!("{MDP}\n{VALEUR_B}\n"));
+    bac
+}
+
+#[test]
+fn deverrouiller_depose_un_fichier_644_par_secret_dans_un_dossier_700() {
+    let bac = coffre_a_deux_secrets("deverrouiller");
+    let xdg = Bac::tmpfs("deverrouiller");
+    let sortie = lancer_avec_xdg(&bac, &xdg.0, &["deverrouiller"], &format!("{MDP}\n"));
+    assert_eq!(code(&sortie), Some(0), "{}", erreur(&sortie));
+    let d = xdg.0.join("coffre");
+    assert_eq!(droits(&d), 0o700);
+    assert_eq!(noms(&d), ["alpha", "beta"]);
+    assert_eq!(fs::read(d.join("alpha")).unwrap(), VALEUR_A.as_bytes());
+    assert_eq!(fs::read(d.join("beta")).unwrap(), VALEUR_B.as_bytes());
+    assert_eq!(droits(&d.join("alpha")), 0o644);
+    assert_eq!(droits(&d.join("beta")), 0o644);
+}
+
+#[test]
+fn deverrouiller_hors_tmpfs_refuse_sans_rien_creer() {
+    let bac = coffre_a_deux_secrets("deverrouiller_disque");
+    // Le bac lui-même est sous /tmp : un overlay sur le disque dans le conteneur, pas un tmpfs.
+    let xdg = Bac::nouveau("deverrouiller_disque_xdg");
+    let sortie = lancer_avec_xdg(&bac, &xdg.0, &["deverrouiller"], &format!("{MDP}\n"));
+    assert_eq!(code(&sortie), Some(2), "{}", erreur(&sortie));
+    assert!(
+        erreur(&sortie).contains("pas un tmpfs"),
+        "{}",
+        erreur(&sortie)
+    );
+    assert!(noms(&xdg.0).is_empty(), "rien de créé");
+    // Sans XDG_RUNTIME_DIR (retirée par `commande`) : refus clair, code 2.
+    let sans = bac.lancer(&["deverrouiller"], &format!("{MDP}\n"));
+    assert_eq!(code(&sans), Some(2));
+    assert!(
+        erreur(&sans).contains("XDG_RUNTIME_DIR"),
+        "{}",
+        erreur(&sans)
+    );
+}
+
+#[test]
+fn un_secret_supprime_disparait_au_deverrouiller_suivant() {
+    let bac = coffre_a_deux_secrets("disparait");
+    let xdg = Bac::tmpfs("disparait");
+    lancer_avec_xdg(&bac, &xdg.0, &["deverrouiller"], &format!("{MDP}\n"));
+    bac.reussir(&["supprimer", "beta"], &format!("{MDP}\n"));
+    let sortie = lancer_avec_xdg(&bac, &xdg.0, &["deverrouiller"], &format!("{MDP}\n"));
+    assert_eq!(code(&sortie), Some(0), "{}", erreur(&sortie));
+    assert_eq!(noms(&xdg.0.join("coffre")), ["alpha"]);
+}
+
+#[test]
+fn verrouiller_retire_tout_sans_demander_le_mot_de_passe() {
+    let bac = coffre_a_deux_secrets("verrouiller");
+    let xdg = Bac::tmpfs("verrouiller");
+    lancer_avec_xdg(&bac, &xdg.0, &["deverrouiller"], &format!("{MDP}\n"));
+    assert_eq!(noms(&xdg.0), ["coffre"]);
+    // Entrée vide : si `verrouiller` demandait un mot de passe, il échouerait.
+    let sortie = lancer_avec_xdg(&bac, &xdg.0, &["verrouiller"], "");
+    assert_eq!(code(&sortie), Some(0), "{}", erreur(&sortie));
+    assert!(noms(&xdg.0).is_empty(), "plus rien");
+    // Déjà verrouillé : rien à faire, pas une erreur.
+    let encore = lancer_avec_xdg(&bac, &xdg.0, &["verrouiller"], "");
+    assert_eq!(code(&encore), Some(0), "{}", erreur(&encore));
+}
+
+// `PR_SET_DUMPABLE` : un autre processus du même compte (ici, root du conteneur, sans la capacité
+// CAP_SYS_PTRACE) ne peut pas ouvrir la mémoire de `coffre` pendant qu'il attend un mot de passe.
+#[test]
+fn la_memoire_du_processus_est_fermee_aux_autres_processus() {
+    let bac = Bac::nouveau("memoire_fermee");
+    let mut enfant = bac
+        .commande(&["init"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // La première question arrive : le processus a passé `prctl` et attend sa saisie (le tube reste ouvert).
+    let mut question = String::new();
+    BufReader::new(enfant.stderr.take().unwrap())
+        .read_line(&mut question)
+        .unwrap();
+    let ouverture = fs::File::open(format!("/proc/{}/mem", enfant.id()));
+    // Tué AVANT de vérifier : un échec du test ne laisse pas de processus derrière lui.
+    enfant.kill().unwrap();
+    enfant.wait().unwrap();
+    assert!(question.contains("mot de passe"), "{question}");
+    assert_eq!(
+        ouverture.err().map(|e| e.kind()),
+        Some(io::ErrorKind::PermissionDenied)
+    );
 }

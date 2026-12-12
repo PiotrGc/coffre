@@ -1,6 +1,7 @@
 # CI du coffre : à chaque push et pull request, sous Linux, la même vérification qu'en local.
-# Lance scripts/verifier.sh (format, clippy, tests) puis les mutations, dans le conteneur des outils
-# (outils.Dockerfile, image rust épinglée par digest) : la CI teste exactement ce que Piotr teste.
+# Lance scripts/verifier.sh (format, clippy, tests), les mutations puis le test de mémoire, dans le
+# conteneur des outils (outils.Dockerfile, image rust épinglée par digest) : la CI teste exactement ce que
+# Piotr teste.
 name: ci
 
 on:
@@ -26,3 +27,8 @@ jobs:
 
       - name: Mutations
         run: scripts/conteneur.sh python3 -I scripts/mutations.py
+
+      # V0.3 : après `deverrouiller`, ni le secret ni le mot de passe ne restent en mémoire ; et la
+      # mémoire du binaire normal est fermée aux autres processus (PR_SET_DUMPABLE).
+      - name: Test de mémoire
+        run: scripts/conteneur.sh python3 -I scripts/test-memoire.py
