@@ -17,8 +17,12 @@
 #![cfg(not(feature = "point-de-controle"))]
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+// `AsRawFd`, `FromRawFd` : passer d'un `File` à son numéro de descripteur et inversement (appels `libc`).
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
+// `CommandExt` (Unix) : donne `pre_exec`, du code lancé dans le processus enfant juste avant le programme.
+use std::os::unix::process::CommandExt;
 // `ExitStatusExt` (Unix) : donne `signal()`, le numéro du signal qui a tué un processus.
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -654,6 +658,130 @@ fn verrouiller_retire_tout_sans_demander_le_mot_de_passe() {
     // Déjà verrouillé : rien à faire, pas une erreur.
     let encore = lancer_avec_xdg(&bac, &xdg.0, &["verrouiller"], "");
     assert_eq!(code(&encore), Some(0), "{}", erreur(&encore));
+}
+
+// --- Saisie au terminal (le chemin de Piotr, sans `--mot-de-passe-stdin`) ---
+
+/// Ouvre un pseudo-terminal neuf : (maître, esclave). Le programme lancé reçoit l'esclave comme terminal ;
+/// le test lit sur le maître ce que le programme affiche, et y écrit ce qu'on « tape au clavier ».
+fn pseudo_terminal() -> (fs::File, fs::File) {
+    let (mut maitre, mut esclave) = (-1, -1);
+    // SÛR : `openpty` écrit deux descripteurs dans les deux entiers, qui vivent pendant l'appel ; les trois
+    // pointeurs nuls sont permis (pas de nom rendu, réglages et taille par défaut). Retour vérifié.
+    let retour = unsafe {
+        libc::openpty(
+            &mut maitre,
+            &mut esclave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(retour, 0, "openpty : {}", io::Error::last_os_error());
+    // SÛR : deux descripteurs neufs, ouverts par `openpty`, possédés par personne d'autre.
+    unsafe {
+        (
+            fs::File::from_raw_fd(maitre),
+            fs::File::from_raw_fd(esclave),
+        )
+    }
+}
+
+/// Les drapeaux « locaux » du terminal (`c_lflag` : `ECHO`, `ICANON`…).
+fn drapeaux_locaux(terminal: &fs::File) -> libc::tcflag_t {
+    // SÛR : `termios` n'est fait que d'entiers, tout à zéro est valide ; `tcgetattr` la remplit à partir
+    // d'un descripteur ouvert (emprunté à `terminal`). Retour vérifié.
+    let mut reglage: libc::termios = unsafe { std::mem::zeroed() };
+    let retour = unsafe { libc::tcgetattr(terminal.as_raw_fd(), &mut reglage) };
+    assert_eq!(retour, 0, "tcgetattr : {}", io::Error::last_os_error());
+    reglage.c_lflag
+}
+
+/// Lance `coffre <arguments>` SANS `--mot-de-passe-stdin`, dans un pseudo-terminal dont il est le
+/// terminal de contrôle (ce que `/dev/tty` désigne). Attend la première question, tape `frappe`, attend la
+/// fin. Rend (tout ce que le terminal a affiché, code de sortie, `c_lflag` du terminal APRÈS la fin).
+fn lancer_au_terminal(
+    bac: &Bac,
+    arguments: &[&str],
+    frappe: &[u8],
+) -> (String, Option<i32>, libc::tcflag_t) {
+    let (mut maitre, esclave) = pseudo_terminal();
+    assert_ne!(
+        drapeaux_locaux(&esclave) & libc::ECHO,
+        0,
+        "précondition : écho actif"
+    );
+    let mut c = Command::new(env!("CARGO_BIN_EXE_coffre"));
+    c.args(arguments)
+        .env("COFFRE_FICHIER", bac.coffre())
+        .env("COFFRE_PARAMETRES_ESSAI", "1")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(esclave.try_clone().unwrap())
+        .stdout(esclave.try_clone().unwrap())
+        .stderr(esclave.try_clone().unwrap());
+    // SÛR : la fermeture tourne dans le processus enfant, entre `fork` et `exec`, et n'appelle que deux
+    // fonctions permises à cet endroit (`setsid`, `ioctl`). Chaque retour est vérifié.
+    // `setsid` : une nouvelle session, sans terminal ; `TIOCSCTTY` : l'esclave (descripteur 0) en devient
+    // le terminal de contrôle.
+    unsafe {
+        c.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut enfant = c.spawn().unwrap();
+    // La question arrive (elle finit par « : ») : le programme attend la saisie.
+    let mut vu = Vec::new();
+    let mut tampon = [0u8; 1024];
+    while !texte(&vu).trim_end().ends_with(':') {
+        let n = maitre.read(&mut tampon).unwrap();
+        assert_ne!(n, 0, "terminal fermé avant la question : {}", texte(&vu));
+        vu.extend_from_slice(&tampon[..n]);
+    }
+    maitre.write_all(frappe).unwrap();
+    let statut = enfant.wait().unwrap();
+    let drapeaux = drapeaux_locaux(&esclave);
+    // Le reste de l'affichage, sans bloquer : `O_NONBLOCK` fait rendre `WouldBlock` quand tout est lu
+    // (l'esclave est encore ouvert ici, le maître ne voit donc jamais la fin du terminal).
+    // SÛR : `fcntl` change un drapeau d'un descripteur ouvert (emprunté à `maitre`). Retour vérifié.
+    let retour = unsafe { libc::fcntl(maitre.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    assert_ne!(retour, -1, "fcntl : {}", io::Error::last_os_error());
+    loop {
+        match maitre.read(&mut tampon) {
+            Ok(0) => break,
+            Ok(n) => vu.extend_from_slice(&tampon[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("lecture du terminal : {e}"),
+        }
+    }
+    (texte(&vu), statut.code(), drapeaux)
+}
+
+#[test]
+fn au_terminal_la_saisie_n_a_pas_d_echo_et_le_terminal_est_remis() {
+    let bac = coffre_a_deux_secrets("terminal");
+    // Entrée au clavier = `\r` (le terminal le traduit en `\n`).
+    let (vu, code, drapeaux) = lancer_au_terminal(&bac, &["lister"], format!("{MDP}\r").as_bytes());
+    assert_eq!(code, Some(0), "{vu}");
+    assert!(vu.contains("alpha") && vu.contains("beta"), "{vu}");
+    assert!(!vu.contains(MDP), "le mot de passe s'est affiché : {vu}");
+    assert_ne!(
+        drapeaux & libc::ECHO,
+        0,
+        "écho non remis après une saisie réussie"
+    );
+    assert_ne!(drapeaux & libc::ICANON, 0, "mode ligne non remis");
+
+    // Ctrl-D sur une ligne vide = fin de la saisie : une erreur, et le terminal est remis quand même.
+    let (vu, code, drapeaux) = lancer_au_terminal(&bac, &["lister"], b"\x04");
+    assert_eq!(code, Some(2), "{vu}");
+    assert_ne!(
+        drapeaux & libc::ECHO,
+        0,
+        "écho non remis après une erreur : {vu}"
+    );
 }
 
 // `PR_SET_DUMPABLE` : un autre processus du même compte (ici, root du conteneur, sans la capacité

@@ -10,8 +10,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-// `AsFd` : emprunter le descripteur de fichier (le numéro du noyau) de l'entrée standard.
-use std::os::fd::AsFd;
+// `AsFd` : emprunter le descripteur de fichier (le numéro du noyau) de l'entrée standard ; `AsRawFd` :
+// lire ce numéro, pour le passer aux fonctions C de `libc` (`tcgetattr`, `tcsetattr`).
+use std::os::fd::{AsFd, AsRawFd};
 // `custom_flags` : passer à `open(2)` un drapeau que la bibliothèque standard n'a pas (`O_NOFOLLOW`).
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -42,7 +43,7 @@ const PARAMETRES_ESSAI: Parametres = Parametres {
 /// Où lire les mots de passe et les valeurs.
 #[derive(Clone, Copy)]
 pub enum Saisie {
-    /// Le terminal, sans écho : ce qu'on tape ne s'affiche pas (crate `rpassword`). Le cas normal.
+    /// Le terminal (`/dev/tty`), sans écho : ce qu'on tape ne s'affiche pas. Le cas normal.
     Terminal,
     /// L'entrée standard, une ligne par question, dans l'ordre des questions (option
     /// `--mot-de-passe-stdin`, pour les tests).
@@ -55,46 +56,119 @@ impl Saisie {
     /// `lire_une_ligne`).
     fn demander(self, question: &str) -> Result<Zeroizing<Vec<u8>>, Erreur> {
         match self {
-            Saisie::Terminal => {
-                // `rpassword::prompt_password` (7.5) : ouvre le terminal (`/dev/tty`), y écrit la question,
-                // coupe l'écho, lit jusqu'à Entrée, remet le terminal comme avant, rend un `String`.
-                let texte = rpassword::prompt_password(question).map_err(echec_saisie)?;
-                // `into_bytes` garde la même mémoire (aucune copie) ; le `Zeroizing` l'effacera.
-                Ok(Zeroizing::new(texte.into_bytes()))
-            }
+            Saisie::Terminal => demander_au_terminal(question),
             Saisie::EntreeStandard => {
                 // La question sur stderr : stdout reste réservé au résultat (`lister`).
                 eprintln!("{question}");
-                lire_une_ligne()
+                // `as_fd` emprunte le descripteur 0, `try_clone_to_owned` le duplique (`dup(2)`) : un
+                // `File` qui partage la position de lecture de l'entrée standard, et qu'on lit sans tampon.
+                let entree = File::from(
+                    io::stdin()
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .map_err(echec_saisie)?,
+                );
+                lire_une_ligne(&entree)
             }
         }
     }
 }
 
-/// Lit une ligne sur l'entrée standard, octet par octet, dans un tampon réservé une fois pour toutes.
+/// Pose `question` sur le terminal et lit la réponse sans l'afficher.
+///
+/// Pourquoi pas une crate (`rpassword`, jusqu'en V0.3) : elle accumulait la saisie dans un `String` qui
+/// grandit par réallocations, et chaque ancien bloc était rendu à l'allocateur sans être effacé (copies
+/// partielles du mot de passe en mémoire). Ici la saisie va dans le tampon de `lire_une_ligne`, réservé une
+/// fois pour toutes.
+/// `/dev/tty` désigne le terminal du processus, même si l'entrée ou la sortie standard sont redirigées.
+/// Erreurs : `Systeme` (pas de terminal, réglage impossible), et celles de `lire_une_ligne`.
+fn demander_au_terminal(question: &str) -> Result<Zeroizing<Vec<u8>>, Erreur> {
+    let terminal = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(echec_saisie)?;
+    let reponse = {
+        // L'écho est coupé AVANT d'afficher la question : rien de ce qui est tapé ensuite ne s'affiche.
+        let _sans_echo = SansEcho::couper(&terminal)?;
+        // `Write` existe pour `&File` : on écrit à travers un emprunt partagé, comme pour la lecture.
+        (&terminal)
+            .write_all(question.as_bytes())
+            .map_err(echec_saisie)?;
+        lire_une_ligne(&terminal)
+        // Fin du bloc : `_sans_echo` est libéré, son `Drop` remet l'écho (même après une erreur).
+    };
+    // Entrée n'a pas été affichée (pas d'écho) : on passe à la ligne nous-mêmes.
+    (&terminal).write_all(b"\n").map_err(echec_saisie)?;
+    reponse
+}
+
+/// Le terminal sans écho, le temps d'une saisie. Sa création coupe l'écho ; sa libération (`Drop`) remet
+/// le réglage d'origine, que la saisie ait réussi, échoué, ou que le programme panique (Rust libère les
+/// variables en remontant une panique).
+///
+/// Le mode ligne (`ICANON`) est gardé : le noyau gère l'effacement (retour arrière) et ne rend la ligne
+/// qu'après Entrée. Ctrl-C (`ISIG`) tue le programme sans passer par `Drop` : bash et zsh remettent alors
+/// eux-mêmes le réglage du terminal, comme après toute commande tuée par un signal.
+/// La durée de vie `'a` : la garde emprunte le terminal, Rust interdit donc de le fermer avant elle.
+struct SansEcho<'a> {
+    terminal: &'a File,
+    origine: libc::termios,
+}
+
+impl<'a> SansEcho<'a> {
+    /// Lit le réglage du terminal, le garde, puis coupe l'écho. Erreur `Systeme` si ce n'est pas un terminal.
+    fn couper(terminal: &'a File) -> Result<SansEcho<'a>, Erreur> {
+        let fd = terminal.as_raw_fd();
+        // SÛR : `termios` est une structure C faite seulement d'entiers ; tout à zéro est une valeur valide.
+        let mut origine: libc::termios = unsafe { std::mem::zeroed() };
+        // SÛR : `fd` est ouvert (emprunté à `terminal`, vivant pendant tout l'appel) ; `origine` est du type
+        // exact que `tcgetattr` remplit. Retour vérifié : on n'utilise `origine` que si l'appel a réussi.
+        if unsafe { libc::tcgetattr(fd, &mut origine) } == -1 {
+            return Err(echec_saisie(io::Error::last_os_error()));
+        }
+        let mut sans_echo = origine;
+        // `&= !ECHO` : met à 0 le seul bit `ECHO`, les autres réglages restent tels quels.
+        sans_echo.c_lflag &= !libc::ECHO;
+        // SÛR : même descripteur ouvert ; `sans_echo` est une copie modifiée d'une structure valide, lue
+        // seulement par le noyau. `TCSANOW` : tout de suite. Retour vérifié.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &sans_echo) } == -1 {
+            return Err(echec_saisie(io::Error::last_os_error()));
+        }
+        Ok(SansEcho { terminal, origine })
+    }
+}
+
+impl Drop for SansEcho<'_> {
+    fn drop(&mut self) {
+        // SÛR : le descripteur est ouvert (l'emprunt `'a` le garantit) ; `origine` a été remplie par
+        // `tcgetattr` dans `couper`. Retour vérifié : `drop` ne peut pas rendre d'erreur, on prévient.
+        if unsafe { libc::tcsetattr(self.terminal.as_raw_fd(), libc::TCSANOW, &self.origine) } == -1
+        {
+            eprintln!("coffre : l'écho du terminal n'a pas pu être remis (tape `stty echo`)");
+        }
+    }
+}
+
+/// Lit une ligne sur `entree` (l'entrée standard ou le terminal), octet par octet, dans un tampon réservé
+/// une fois pour toutes.
 ///
 /// Pourquoi pas `io::stdin().read_line` : `stdin()` garde un tampon caché de 8 KiB, qui contiendrait une
-/// copie des réponses et ne serait jamais effacé. Ici on lit directement le descripteur 0, un octet à la
+/// copie des réponses et ne serait jamais effacé. Ici on lit directement le descripteur, un octet à la
 /// fois : on ne lit jamais au-delà du `\n`, et aucune copie ne reste ailleurs que dans `ligne`.
 /// Pourquoi réserver `VALEUR_MAX` d'avance : un `Vec` qui grandit se réalloue et laisse l'ancienne copie
-/// derrière lui, jamais effacée. Celui-ci ne grandit jamais.
-/// Erreurs : `Refus` si la ligne dépasse 64 KiB ou si l'entrée est finie avant la réponse ; `Systeme`.
-fn lire_une_ligne() -> Result<Zeroizing<Vec<u8>>, Erreur> {
-    // `as_fd` emprunte le descripteur 0, `try_clone_to_owned` le duplique (`dup(2)`) : un `File` qui
-    // partage la position de lecture de l'entrée standard, et qu'on peut lire sans tampon.
-    let mut entree = File::from(
-        io::stdin()
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(echec_saisie)?,
-    );
+/// derrière lui, jamais effacée. Celui-ci ne grandit jamais : au-delà de `VALEUR_MAX`, c'est un refus.
+/// `mut entree: &File` : `Read` existe pour `&File` ; on lit à travers un emprunt, sans posséder le fichier.
+/// Erreurs : `Refus` si la ligne dépasse 64 KiB (la plus grande valeur que le coffre accepte) ou si la
+/// saisie est finie avant la réponse ; `Systeme`.
+fn lire_une_ligne(mut entree: &File) -> Result<Zeroizing<Vec<u8>>, Erreur> {
     let mut ligne = Zeroizing::new(Vec::with_capacity(VALEUR_MAX));
     let mut octet = Zeroizing::new([0u8; 1]);
     loop {
-        // `read` rend le nombre d'octets lus : 0 = fin des données (tube fermé).
+        // `read` rend le nombre d'octets lus : 0 = fin des données (tube fermé, Ctrl-D au terminal).
         if entree.read(&mut octet[..]).map_err(echec_saisie)? == 0 {
             if ligne.is_empty() {
-                return Err(Erreur::Refus("entrée standard terminée avant la réponse"));
+                return Err(Erreur::Refus("saisie terminée avant la réponse"));
             }
             return Ok(ligne);
         }

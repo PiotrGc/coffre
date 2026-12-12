@@ -13,7 +13,7 @@ mot de passe et secret tirés au hasard à chaque lancement, le tout effacé à 
   c. lance `deverrouiller` : il dépose les secrets, libère tout, puis s'arrête lui-même (SIGSTOP) ; le
      script lit alors toute sa mémoire lisible (/proc/<pid>/maps et /proc/<pid>/mem). Deux fois : mot de
      passe donné par l'entrée standard (`--mot-de-passe-stdin`), puis tapé dans un pseudo-terminal (le
-     chemin réel, rpassword) ;
+     chemin réel : `coffre` lit /dev/tty lui-même, sans écho) ;
   d. ATTENDU : le marqueur ABSENT, le mot de passe maître ABSENT, dans les deux cas ;
   e. auto-contrôle : même chose avec l'effacement de `Secret` neutralisé dans src/secret.rs ; le marqueur
      doit alors être TROUVÉ (preuve que le test sait voir), puis secret.rs est remis à l'identique ;
@@ -28,6 +28,10 @@ pas `prctl`, s'ouvre, elle. Le refus de f vient donc bien de `prctl`.
 Comment on cherche : la valeur est cherchée par morceaux de 16 octets (tous ceux de sa partie tirée au
 hasard). Quand un bloc de mémoire est libéré, l'allocateur (glibc) écrit ses propres pointeurs sur ses 16
 premiers octets : chercher la valeur entière manquerait une copie dont seul le début a été écrasé.
+Pourquoi des valeurs LONGUES (`ALEATOIRE` caractères tirés au hasard) : une saisie qui grandit par
+réallocations (8, 16, 32, 64, 128 octets…) laisse derrière elle des blocs libérés sans être effacés ; une
+valeur courte tiendrait dans le premier bloc et ne laisserait aucune copie à trouver. Avec 96 caractères,
+la saisie passe par toutes ces tailles.
 """
 
 import fcntl
@@ -52,6 +56,7 @@ EFFACEMENT = "self.0.zeroize();"
 SANS_EFFACEMENT = "let _ = &mut self.0; // MUTATION de scripts/test-memoire.py"
 
 MORCEAU = 16  # octets ; 16 caractères hexadécimaux tirés au hasard = 64 bits, aucune fausse alerte possible
+ALEATOIRE = 96  # caractères hexadécimaux tirés au hasard, dans le mot de passe et dans le marqueur
 
 resultats = []  # (conforme, texte), une entrée par contrôle
 
@@ -152,9 +157,9 @@ def lancer_par_l_entree_standard(env, mdp):
 
 
 def lancer_au_terminal(env, mdp):
-    """Lance `deverrouiller` SANS option : le mot de passe est tapé au terminal, lu par rpassword (le
-    chemin de Piotr). `os.openpty` crée un pseudo-terminal ; `start_new_session` (setsid) puis l'ioctl
-    `TIOCSCTTY` en font le terminal de contrôle du processus : c'est lui que rpassword ouvre (/dev/tty)."""
+    """Lance `deverrouiller` SANS option : le mot de passe est tapé au terminal (le chemin de Piotr).
+    `os.openpty` crée un pseudo-terminal ; `start_new_session` (setsid) puis l'ioctl `TIOCSCTTY` en font le
+    terminal de contrôle du processus : c'est lui que `coffre` ouvre (/dev/tty)."""
     maitre, esclave = os.openpty()
     processus = subprocess.Popen(
         [str(BINAIRE_CONTROLE), "deverrouiller"],
@@ -166,7 +171,7 @@ def lancer_au_terminal(env, mdp):
         env=env,
     )
     os.close(esclave)
-    os.read(maitre, 1024)  # attend la question : rpassword a coupé l'écho et lit
+    os.read(maitre, 1024)  # attend la question : `coffre` a coupé l'écho et lit
     os.write(maitre, f"{mdp}\r".encode())  # Entrée au clavier = `\r`
     # Le maître reste ouvert jusqu'à la fin du processus (sinon le terminal disparaît sous lui).
     processus.maitre = maitre
@@ -236,8 +241,9 @@ def main():
     controle(True, "a. binaires construits (contrôle : feature point-de-controle ; normal)")
 
     # Valeurs FICTIVES, neuves à chaque lancement : rien ne peut être déjà en mémoire par hasard.
-    aleatoire_mdp = secrets.token_hex(32)
-    aleatoire_marqueur = secrets.token_hex(32)
+    # `token_hex(n)` rend 2n caractères hexadécimaux.
+    aleatoire_mdp = secrets.token_hex(ALEATOIRE // 2)
+    aleatoire_marqueur = secrets.token_hex(ALEATOIRE // 2)
     mdp = f"mdp-fictif-{aleatoire_mdp}"
     marqueur = f"MARQUEUR-{aleatoire_marqueur}"
 
@@ -257,7 +263,7 @@ def main():
 
         for lancement, mode in (
             (lancer_par_l_entree_standard, "mot de passe par l'entrée standard"),
-            (lancer_au_terminal, "mot de passe tapé au terminal, rpassword"),
+            (lancer_au_terminal, "mot de passe tapé au terminal, /dev/tty"),
         ):
             r = deverrouiller_et_lire(env, mdp, aleatoire_marqueur, aleatoire_mdp, xdg, lancement)
             depose = r is not None and (xdg / "coffre" / "marqueur").read_bytes() == marqueur.encode()

@@ -18,11 +18,10 @@ argon2 = { version = "0.6.0", features = ["zeroize"] }
 # Chiffrement authentifié XChaCha20-Poly1305. 0.11.0 publiée le 28/06/2026 ; audit NCC Group (2020).
 # Feature `zeroize` (V0.1) : le chiffreur garde une copie de la clé ; sans elle, cette copie n'est pas effacée.
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
-# Appels système sans équivalent dans std : `prctl` (mémoire fermée) et `statfs` (est-ce un tmpfs ?).
+# Appels système sans équivalent dans std : `prctl` (mémoire fermée), `statfs` (est-ce un tmpfs ?), et
+# `tcgetattr`/`tcsetattr` (couper l'écho du terminal ; remplace la crate `rpassword` depuis la V0.3).
 # 0.2.191 publiée le 16/10/2026, dépôt rust-lang/libc.
 libc = "0.2.191"
-# Saisie du mot de passe maître sans écho dans le terminal. 7.5.5 publiée le 10/11/2026.
-rpassword = "7.5.5"
 
 [features]
 # TEST DE MÉMOIRE SEULEMENT (scripts/test-memoire.py), jamais dans le binaire installé : `coffre` ne ferme
