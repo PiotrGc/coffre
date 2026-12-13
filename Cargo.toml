@@ -1,6 +1,6 @@
 [package]
 name = "coffre"
-version = "0.0.0"
+version = "1.0.0"
 edition = "2024"
 # 1.100 : la version de l'image des outils (outils.Dockerfile). Rien de plus ancien n'est testé.
 rust-version = "1.100"

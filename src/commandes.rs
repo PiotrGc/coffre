@@ -454,7 +454,7 @@ pub fn importer(saisie: Saisie, dossier: &Path) -> Result<(), Erreur> {
     eprintln!(
         "coffre : import réussi. Les fichiers d'origine sont toujours en clair sur le disque : supprime-les \
          après vérification (coffre lister, coffre deverrouiller), puis change ces mots de passe (README, \
-         « Ce que le coffre ne protège pas »)."
+         « Modèle de menace »)."
     );
     Ok(())
 }
