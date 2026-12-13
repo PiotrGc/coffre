@@ -4,9 +4,10 @@ Un coffre de secrets en ligne de commande, écrit en Rust, pour mon homelab. Il 
 mes services chiffrés sur le disque (Argon2id + XChaCha20-Poly1305, crates RustCrypto), et ne les sort en
 clair qu'en mémoire (un tmpfs) au démarrage du homelab.
 
-**État : V0.3.** Le coffre est chiffré, se gère en ligne de commande, et `deverrouiller` dépose les
+**État : V0.4.** Le coffre est chiffré, se gère en ligne de commande, et `deverrouiller` dépose les
 secrets dans un tmpfs pour Docker Compose. Un test lit la mémoire du processus pour prouver qu'aucun secret
-ni mot de passe n'y reste. Ne pas utiliser pour de vrais secrets avant la V1.0.
+ni mot de passe n'y reste. `scripts/installer.sh` installe le binaire depuis le dernier commit. Ne pas
+utiliser pour de vrais secrets avant la V1.0.
 
 ## Commandes
 ```sh
@@ -52,10 +53,20 @@ mémoire est fermée aux autres programmes du compte.
 Option `--mot-de-passe-stdin` (tests) : chaque saisie est lue sur l'entrée standard, une ligne par
 question, dans l'ordre des questions.
 
-## Installer : TOUJOURS `--release`
+## Installer : `scripts/installer.sh`
 ```sh
-scripts/conteneur.sh cargo build --locked --release   # puis copier target/release/coffre dans le PATH
+scripts/installer.sh        # installe ~/.local/bin/coffre, construit depuis le dernier commit
+scripts/test-installer.sh   # ses tests, dans un clone jetable (n'installe rien dans ~/.local/bin)
 ```
+Le script refuse un dossier de travail modifié (`git status --porcelain` non vide), extrait le dernier
+commit (`git archive HEAD`) dans un dossier temporaire neuf (effacé à la fin, même après une erreur), le
+construit en `--release` dans le conteneur, contrôle le binaire (aucun crochet de test, ni la feature
+`point-de-controle` ; `coffre aide` doit tourner sur l'hôte), l'installe d'un coup (copie à côté puis
+`mv`), et affiche le commit et l'empreinte `sha256sum` du binaire installé.
+Pourquoi le commit et jamais le dossier de travail : `scripts/mutations.py` et `test-memoire.py` modifient
+`src/` en place ; une mutation interrompue (coupure, `docker kill`) pourrait y laisser un `crypto.rs`
+affaibli. `COFFRE_DESTINATION` change le dossier d'installation (les tests s'en servent).
+
 Les crochets de test (`COFFRE_PARAMETRES_ESSAI`, `COFFRE_ESSAI_*`) n'existent que dans le build de
 développement (`cargo build` sans `--release`, `target/debug/`) : un binaire de développement installé
 accepterait un coffre neuf avec Argon2 au minimum, et pourrait être arrêté en pleine écriture. Ne jamais

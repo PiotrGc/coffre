@@ -5,6 +5,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Syntaxe des scripts shell (installer.sh compris), sur l'hôte : `bash -n` lit sans rien exécuter.
+for script in scripts/*.sh; do bash -n "$script"; done
+
 # `-D warnings` : un avertissement de clippy compte comme une erreur.
 # `--locked` : cargo échoue au lieu de modifier Cargo.lock en silence (une dépendance ne change jamais sans
 # qu'on le voie dans un commit).
