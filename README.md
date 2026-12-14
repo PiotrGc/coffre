@@ -1,5 +1,27 @@
 # coffre
 
+Un coffre de secrets en Rust pour mon homelab : un seul fichier chiffré (Argon2id + XChaCha20-Poly1305), ouvert en mémoire au démarrage, pour qu'aucun mot de passe ne traîne en clair sur le disque.
+
+[![ci](https://github.com/PiotrGc/coffre/actions/workflows/ci.yml/badge.svg)](https://github.com/PiotrGc/coffre/actions/workflows/ci.yml)
+
+```mermaid
+flowchart LR
+  MP["Mot de passe maître"] --> A["Argon2id<br/>2 GiB, 2 passes"]
+  A --> K["clé de 32 octets"]
+  K --> X["XChaCha20-Poly1305"]
+  X <--> F[("coffre.chiffre")]
+  X -->|coffre deverrouiller| T["tmpfs<br/>$XDG_RUNTIME_DIR/coffre/"]
+  T -->|secrets montés en fichier| D["conteneurs<br/>Docker Compose"]
+```
+
+**Ce que j'ai appris**
+- Régler une dérivation de clé en mesurant sur ma machine : la mémoire d'abord, les passes ensuite.
+- Le chiffrement authentifié : un seul octet modifié dans le fichier et l'ouverture échoue.
+- Effacer les secrets de la mémoire en Rust, et fermer la mémoire du processus aux autres (`PR_SET_DUMPABLE`).
+- Écrire un modèle de menace honnête, qui dit aussi ce dont l'outil ne protège pas.
+
+---
+
 Un coffre de secrets en ligne de commande, écrit en Rust, pour mon homelab. Les mots de passe de mes
 services (Grafana, serveur-http, candidatures, ntfy, Gmail) vivent dans un seul fichier chiffré
 (Argon2id + XChaCha20-Poly1305, crates RustCrypto), protégé par un mot de passe maître. Au démarrage du
