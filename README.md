@@ -23,37 +23,16 @@ flowchart LR
 - Écrire un modèle de menace qui dit aussi ce que le coffre ne protège pas : 4 cas protégés, 5 non protégés.
 - Vérifier par des tests ce que j'avance : 90 mutations détectées sur 90, un test qui lit `/proc/<pid>/mem`, et une écriture atomique (`fsync` puis `rename`).
 
-Un coffre de secrets en Rust pour mon homelab : un seul fichier chiffré (Argon2id + XChaCha20-Poly1305), ouvert en mémoire au démarrage, pour qu'aucun mot de passe ne traîne en clair sur le disque.
-
-[![ci](https://github.com/PiotrGc/coffre/actions/workflows/ci.yml/badge.svg)](https://github.com/PiotrGc/coffre/actions/workflows/ci.yml)
-
-```mermaid
-flowchart LR
-  MP["Mot de passe maître"] --> A["Argon2id<br/>2 GiB, 2 passes"]
-  A --> K["clé de 32 octets"]
-  K --> X["XChaCha20-Poly1305"]
-  X <--> F[("coffre.chiffre")]
-  X -->|coffre deverrouiller| T["tmpfs<br/>$XDG_RUNTIME_DIR/coffre/"]
-  T -->|secrets montés en fichier| D["conteneurs<br/>Docker Compose"]
-```
-
-**Ce que j'ai appris**
-- Régler une dérivation de clé en mesurant sur ma machine : la mémoire d'abord, les passes ensuite.
-- Le chiffrement authentifié : un seul octet modifié dans le fichier et l'ouverture échoue.
-- Effacer les secrets de la mémoire en Rust, et fermer la mémoire du processus aux autres (`PR_SET_DUMPABLE`).
-- Écrire un modèle de menace honnête, qui dit aussi ce dont l'outil ne protège pas.
-
----
-
 Un coffre de secrets en ligne de commande, écrit en Rust, pour mon homelab. Les mots de passe de mes
 services (Grafana, serveur-http, candidatures, ntfy, Gmail) vivent dans un seul fichier chiffré
 (Argon2id + XChaCha20-Poly1305, crates RustCrypto), protégé par un mot de passe maître. Au démarrage du
 homelab, `coffre deverrouiller` les dépose en clair dans un dossier en mémoire (un tmpfs), où Docker
 Compose les monte dans les conteneurs ; jamais un secret en clair sur le disque.
 
-**État : V1.0.** Testé (tests d'intégration sur le vrai binaire, tests de mutation, lecture de la mémoire
-du processus), installé par `scripts/installer.sh`. Ce qui reste à faire avant de s'en servir pour de
-vrai est en fin de page (« Ce qui reste à faire par Piotr »).
+**État : V1.0 (tag `v1.0.0`), en service dans mon homelab depuis le 13/12/2026.** Testé (tests
+d'intégration sur le vrai binaire, tests de mutation, lecture de la mémoire du processus), installé par
+`scripts/installer.sh`. La migration, le changement de tous les mots de passe et le ménage des anciens
+fichiers en clair sont faits (fin de page).
 
 ```sh
 scripts/installer.sh                                   # installe ~/.local/bin/coffre (voir « Installer »)
@@ -287,10 +266,11 @@ elle accumulait la saisie dans un `String` qui grandit par réallocations, en la
 non effacés.
 Toutes les commandes cargo des scripts passent `--locked` : `Cargo.lock` ne change jamais en silence.
 
-## Ce qui reste à faire par Piotr
-1. **Migration, côté homelab** : `coffre init`, `coffre importer` des anciens fichiers de secrets, Compose
-   qui lit `$XDG_RUNTIME_DIR/coffre/<nom>`, `COFFRE_FICHIER` dans la config du shell.
-2. **Rotation** : changer chaque mot de passe importé (avec `generer` quand l'application le permet) : les
-   anciennes valeurs ont existé en clair sur le disque.
-3. **Ménage** : supprimer les anciens fichiers en clair, et les anciennes sauvegardes qui les contiennent.
-4. **Tag** : `git tag -a v1.0.0` sur le commit livré.
+## Mise en service (13/12/2026)
+1. Migration côté homelab : `coffre init`, `coffre importer` des anciens fichiers de secrets, Compose qui
+   lit `$XDG_RUNTIME_DIR/coffre/<nom>`, puis un redémarrage du PC pour valider le démarrage.
+2. Rotation : chaque mot de passe importé a été changé (`generer` quand l'application le permet,
+   `ajouter` pour Gmail), puisque les anciennes valeurs avaient existé en clair sur le disque. Les anciens
+   mots de passe sont refusés par chaque service.
+3. Ménage : les anciens fichiers en clair et les sauvegardes qui les contenaient sont à la corbeille.
+4. Tag `v1.0.0` publié.
