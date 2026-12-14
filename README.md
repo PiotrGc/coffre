@@ -1,5 +1,28 @@
 # coffre
 
+[![CI](https://github.com/PiotrGc/coffre/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/PiotrGc/coffre/actions/workflows/ci.yml)
+
+Un coffre de secrets en Rust pour mon homelab. Les mots de passe vivent dans un fichier chiffré (Argon2id + XChaCha20-Poly1305) et ne sont déposés en clair qu'en mémoire, dans un tmpfs. Un test lit la mémoire du processus pour vérifier qu'il n'y reste rien.
+
+![Démo : init, generer, lister, l'en-tête du fichier chiffré, deverrouiller dans un tmpfs, puis verrouiller](docs/demo.gif)
+
+Le coffre de la démo est jetable, avec un mot de passe maître fictif.
+
+```mermaid
+flowchart LR
+    mdp["Mot de passe maître"] -- "Argon2id, 2 GiB" --> cle["Clé de 32 octets"]
+    fichier[("coffre.chiffre")] --> aead["XChaCha20-Poly1305"]
+    cle --> aead
+    aead -- "coffre deverrouiller" --> tmpfs["$XDG_RUNTIME_DIR/coffre/<br/>tmpfs, en mémoire"]
+    tmpfs -- "secrets de Docker Compose" --> apps["Conteneurs du homelab"]
+```
+
+## Ce que j'ai appris
+- Pourquoi Rust ici : la mémoire est libérée à un moment connu, et `zeroize` l'efface juste avant. J'ai aussi appris la limite de cet argument : les copies du noyau et les apps en Go qui gardent le secret.
+- La cryptographie appliquée : dériver une clé d'un mot de passe (Argon2id, réglé sur 2 GiB et environ 2 s, mesuré), du chiffrement authentifié, et un en-tête authentifié lui aussi.
+- Écrire un modèle de menace qui dit aussi ce que le coffre ne protège pas : 4 cas protégés, 5 non protégés.
+- Vérifier par des tests ce que j'avance : 90 mutations détectées sur 90, un test qui lit `/proc/<pid>/mem`, et une écriture atomique (`fsync` puis `rename`).
+
 Un coffre de secrets en Rust pour mon homelab : un seul fichier chiffré (Argon2id + XChaCha20-Poly1305), ouvert en mémoire au démarrage, pour qu'aucun mot de passe ne traîne en clair sur le disque.
 
 [![ci](https://github.com/PiotrGc/coffre/actions/workflows/ci.yml/badge.svg)](https://github.com/PiotrGc/coffre/actions/workflows/ci.yml)
